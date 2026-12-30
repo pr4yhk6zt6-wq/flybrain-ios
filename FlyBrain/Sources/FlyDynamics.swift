@@ -1222,7 +1222,8 @@ final class FlyDynamics {
                 let Siqd = Si * qd[j]
                 let cii = crm(v[i]) * Siqd
                 ci[i] = cii
-                let Di = dot(Si, Ui) + armature[j] + damping[j] * dt
+                let DiRaw = dot(Si, Ui) + armature[j] + damping[j] * dt
+                let Di = (DiRaw.isFinite && abs(DiRaw) > 1e-18) ? DiRaw : 1e-18
                 // Featherstone 7.42: the articulated-body inertia *loses* the
                 // rank-one term the joint cannot see, I^a = I^A - U U^T / D.
                 // This read `- (outer(Ui) * (-1 / Di))`, which is I^A + U U^T / D
@@ -1280,7 +1281,7 @@ final class FlyDynamics {
         rootPos += vel * dt
         rootQuat = quatMul(rootQuat, quatFromVec(Rb.transpose * omega * dt))
         let qn = (rootQuat * rootQuat).sum().squareRoot()
-        if qn > 0 { rootQuat /= qn }
+        if qn.isFinite && qn > 1e-12 { rootQuat /= qn } else { rootQuat = Quat(1, 0, 0, 0) }
         for j in 0..<nj {
             qd[j] += dt * qdd[j]
             q[j] += dt * qd[j]
@@ -1299,6 +1300,40 @@ final class FlyDynamics {
             }
         }
         return qdd
+    }
+
+    /// True if the root pose, velocities and every joint coordinate are finite.
+    var isStateFinite: Bool {
+        if !(rootPos.x.isFinite && rootPos.y.isFinite && rootPos.z.isFinite) { return false }
+        if !(rootQuat.x.isFinite && rootQuat.y.isFinite && rootQuat.z.isFinite && rootQuat.w.isFinite) { return false }
+        if !(vel.x.isFinite && vel.y.isFinite && vel.z.isFinite) { return false }
+        if !(omega.x.isFinite && omega.y.isFinite && omega.z.isFinite) { return false }
+        for v in q where !v.isFinite { return false }
+        for v in qd where !v.isFinite { return false }
+        return true
+    }
+
+    /// Snapshot of the mutable integration state for NaN rollback protection.
+    struct StateSnapshot {
+        let rootPos: Vec3
+        let rootQuat: Quat
+        let vel: Vec3
+        let omega: Vec3
+        let q: [Double]
+        let qd: [Double]
+    }
+
+    func snapshotState() -> StateSnapshot {
+        StateSnapshot(rootPos: rootPos, rootQuat: rootQuat, vel: vel, omega: omega, q: q, qd: qd)
+    }
+
+    func restoreState(_ s: StateSnapshot, zeroVelocities: Bool = true) {
+        rootPos = s.rootPos
+        rootQuat = s.rootQuat
+        vel = zeroVelocities ? .zero : s.vel
+        omega = zeroVelocities ? .zero : s.omega
+        q = s.q
+        qd = zeroVelocities ? [Double](repeating: 0, count: s.qd.count) : s.qd
     }
 
     // MARK: Muscles

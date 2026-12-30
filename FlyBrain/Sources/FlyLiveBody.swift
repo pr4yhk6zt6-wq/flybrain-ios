@@ -139,9 +139,21 @@ final class FlyLiveBody {
                                   activationRight: wingActivation.y)
         wingWrench = w
         if thoraxIndex >= 0 {
-            wingWrenchArray[thoraxIndex] = SVec6(
-                Vec3(w.moment.x, w.moment.y, w.moment.z),
-                Vec3(w.force.x, w.force.y, w.force.z))
+            let finiteMoment = w.moment.x.isFinite && w.moment.y.isFinite && w.moment.z.isFinite
+            let finiteForce = w.force.x.isFinite && w.force.y.isFinite && w.force.z.isFinite
+            if finiteMoment && finiteForce {
+                // Clamp extreme wing impulse so an explicit-Euler step cannot explode
+                let maxF = 20.0, maxM = 5.0
+                let fx = max(-maxF, min(maxF, w.force.x))
+                let fy = max(-maxF, min(maxF, w.force.y))
+                let fz = max(-maxF, min(maxF, w.force.z))
+                let mx = max(-maxM, min(maxM, w.moment.x))
+                let my = max(-maxM, min(maxM, w.moment.y))
+                let mz = max(-maxM, min(maxM, w.moment.z))
+                wingWrenchArray[thoraxIndex] = SVec6(Vec3(mx, my, mz), Vec3(fx, fy, fz))
+            } else {
+                wingWrenchArray[thoraxIndex] = .zero
+            }
             dynamics.externalWrench = wingWrenchArray
         }
         let s = sin(2 * Double.pi * strokePhase)
@@ -218,6 +230,7 @@ final class FlyLiveBody {
         let want = wallSeconds / dt
         let count = max(1, Int(min(want, affordable).rounded(.down)))
 
+        var lastGood = dynamics.snapshotState()
         for _ in 0..<count {
             // --- the cord, once per millisecond of simulated time ---------
             if let drive, simulatedMS >= nextCordAtMS {
@@ -236,6 +249,14 @@ final class FlyLiveBody {
             stepWings()
             dynamics.step(dt: dt, torque: dynamics.muscleTorque(
                 q: dynamics.q, qd: dynamics.qd, excitation: exc))
+            if dynamics.isStateFinite {
+                lastGood = dynamics.snapshotState()
+            } else {
+                dynamics.restoreState(lastGood, zeroVelocities: true)
+                wingWrenchArray = [SVec6](repeating: .zero, count: dynamics.asset.bodies.count)
+                dynamics.externalWrench = wingWrenchArray
+                break
+            }
         }
         steps += count
         windowSteps += count
