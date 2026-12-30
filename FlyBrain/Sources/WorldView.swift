@@ -84,8 +84,6 @@ final class WorldRig {
         // not of this file. The panes are the one view in IMG_2715 that showed
         // a fly standing correctly assembled: they are the measurement that
         // says the pose and the meshes are fine and the main camera is not.
-        let base = (0.03 * 0.03 + 0.30 * 0.30 + 0.05 * 0.05).squareRoot()
-        let s = paneDistance / base
         camera(main, CGFloat(mainFov), SCNVector3(0.40, -0.30, 0.25))
         // Both eye panes are TRUE first-person compound-eye cameras looking OUTWARD
         // from the fly's head (forward-left and forward-right), never back at its own face.
@@ -274,13 +272,12 @@ final class WorldRig {
 /// `BrainEngine`, which is itself main-actor. The compiler is right to insist;
 /// an actor-agnostic `WorldModel` would have been a claim that it is used off
 /// the main thread, which it is not.
-@MainActor
-
 enum ControlMode: String {
     case fullPhysics = "100%"
     case dnOctopus = "DN"
 }
 
+@MainActor
 final class WorldModel: ObservableObject {
     /// Running, or paused mid-stance.
     @Published var running: Bool = true
