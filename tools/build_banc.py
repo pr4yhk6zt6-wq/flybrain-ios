@@ -202,9 +202,15 @@ ap.add_argument("--meta-out", default="build/flybanc_meta.json")
 # spans about 1.4 mm, so 0.5 m/s collapses every delay to 1-2 ms. 0.25 m/s puts
 # the spread at 1-7 ms, which is both defensible and visible.
 ap.add_argument("--conduction-speed", type=float, default=0.25)
+ap.add_argument("--preset", choices=["debug", "small", "medium", "full"], default=None,
+                help="Resolution preset (Item 8): overrides --min-syn (debug=5, small=3, medium=2, full=1).")
 ap.add_argument("--min-syn", type=int, default=3,
                 help="BANC's recommended pair threshold")
 args = ap.parse_args()
+if args.preset is not None:
+    _PRESET_MIN_SYN = {"debug": 5, "small": 3, "medium": 2, "full": 1}
+    args.min_syn = _PRESET_MIN_SYN[args.preset]
+    print(f"[build_banc] preset={args.preset} -> min_syn={args.min_syn}")
 os.makedirs(os.path.dirname(args.out) or ".", exist_ok=True)
 R = args.raw
 

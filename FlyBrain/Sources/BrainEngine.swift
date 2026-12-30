@@ -12,6 +12,13 @@ import Combine
 
 @MainActor
 final class BrainEngine: ObservableObject {
+    /// Discovers bundled connectome resolutions (Item 8: debug/small/medium/full).
+    static func bundledConnectomeURLs() -> [URL] {
+        let candidates = ["flybanc", "flybanc_debug", "flybanc_small", "flybanc_medium", "flybanc_full"]
+        return candidates.compactMap { Bundle.main.url(forResource: $0, withExtension: "bin") }
+    }
+
+
 
     @Published private(set) var isReady = false
     @Published private(set) var loadError: String?

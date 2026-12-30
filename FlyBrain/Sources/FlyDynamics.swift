@@ -696,6 +696,8 @@ final class FlyDynamics {
     /// the thorax body's own origin sits in, so what it returns can go straight
     /// in. Empty means no wings, and nothing changes.
     var externalWrench: [SVec6] = []
+    /// Optional circular glass-dome wall radius in cm (0 = open floor, preserves golden tests).
+    var domeRadius: Double = 0
     /// Hinge targets for the joints whose motion comes from outside the muscle
     /// loop — the wing stroke, which item 6 takes from the animal's *measured*
     /// beat rather than from the flight muscles (docs/ASSUMPTIONS.md #37: the
@@ -1074,6 +1076,25 @@ final class FlyDynamics {
             bodiesInContact.insert(body)
             for (key, geoms) in footGeoms where geoms.contains(g) {
                 footForce[key, default: 0] += normal
+            }
+        }
+        // Item 18: optional circular glass dome wall penalty contact (body frame).
+        if domeRadius > 0 && hasFreeRoot && root < nBody {
+            let rx = rootPos.x
+            let ry = rootPos.y
+            let r = (rx * rx + ry * ry).squareRoot()
+            if r > domeRadius && r.isFinite && r > 1e-9 {
+                let pen = r - domeRadius
+                let nx = -rx / r
+                let ny = -ry / r
+                let vRad = vel.x * nx + vel.y * ny
+                let kWall = 120.0
+                let bWall = 0.8
+                let fMag = max(0.0, kWall * pen - bWall * vRad)
+                let Fw = Vec3(nx * fMag, ny * fMag, 0)
+                let Fb = rot[root].transpose * Fw
+                impact[root] += SVec6(.zero, Fb)
+                contacts += 1
             }
         }
         return impact

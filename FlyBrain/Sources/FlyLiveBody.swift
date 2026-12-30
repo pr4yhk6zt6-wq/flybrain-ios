@@ -185,6 +185,8 @@ final class FlyLiveBody {
     /// Simulated time since start-up, ms.
     private(set) var simulatedMS: Double = 0
     private(set) var contacts = 0
+    /// Number of times the NaN rollback guard caught a solver blow-up.
+    private(set) var solverRecoveries = 0
     private(set) var feetDown = 0
     private(set) var centreHeight = 0.0
     private(set) var centreSpeed = 0.0
@@ -252,6 +254,7 @@ final class FlyLiveBody {
             if dynamics.isStateFinite {
                 lastGood = dynamics.snapshotState()
             } else {
+                solverRecoveries += 1
                 dynamics.restoreState(lastGood, zeroVelocities: true)
                 wingWrenchArray = [SVec6](repeating: .zero, count: dynamics.asset.bodies.count)
                 dynamics.externalWrench = wingWrenchArray

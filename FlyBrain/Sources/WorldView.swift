@@ -399,6 +399,7 @@ final class WorldModel: ObservableObject {
 
     func start() {
         guard link == nil else { return }
+        live.dynamics.domeRadius = 0.62
         attachCord()
         last = 0
         let l = CADisplayLink(target: self, selector: #selector(tick(_:)))
@@ -971,7 +972,9 @@ struct WorldHUD: View {
                 .lineLimit(1)
             line(String(format: "feet %d/6 · COM z %+.4f cm · %d contacts",
                         model.live.feetDown, model.live.centreHeight,
-                        model.live.contacts))
+                        model.live.contacts)
+                 + (model.live.solverRecoveries > 0
+                    ? " · recovered \(model.live.solverRecoveries)" : ""))
             line("\(model.world.meshCount) meshes · "
                  + "\(model.world.faceCount) triangles · 102 joints")
             // The loop, in one line: what the pools are doing, and how fast the
