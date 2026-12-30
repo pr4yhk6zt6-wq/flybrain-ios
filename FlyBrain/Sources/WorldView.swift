@@ -275,6 +275,12 @@ final class WorldRig {
 /// an actor-agnostic `WorldModel` would have been a claim that it is used off
 /// the main thread, which it is not.
 @MainActor
+
+enum ControlMode: String {
+    case fullPhysics = "100%"
+    case dnOctopus = "DN"
+}
+
 final class WorldModel: ObservableObject {
     /// Running, or paused mid-stance.
     @Published var running: Bool = true
@@ -406,6 +412,16 @@ final class WorldModel: ObservableObject {
     private let loomingDuration: CFTimeInterval = 0.45
     private var foodSpotIndex = 0
     @Published private(set) var worldActionLine = ""
+    /// Toggle between full 102-joint CPU physics (`100%`) and high-level
+    /// octopus/descending-neuron mode (`DN`, skips 10 kHz physics for 60 FPS).
+    @Published var controlMode: ControlMode = .fullPhysics
+    @Published private(set) var dnStateLabel = "idle"
+    private var dnPos = SIMD3<Double>(0, 0, 0)
+    private var dnYaw: Double = 0
+    private var prevEyeLumL: Float = 0.5
+    private var prevEyeLumR: Float = 0.5
+    private var dnEvadeTimer: Double = 0
+    private var dnEvadeTurn: Double = 0
 
 
     /// The body's rotation as the halteres report it, degrees per second, body
@@ -648,18 +664,104 @@ final class WorldModel: ObservableObject {
         node.position = SCNVector3(Float(pos.x), Float(pos.y), Float(pos.z))
     }
 
+    func toggleControlMode() {
+        if controlMode == .fullPhysics {
+            let c = world.centre()
+            dnPos = SIMD3<Double>(Double(c.x), Double(c.y), Double(c.z))
+            let q = live.dynamics.rootQuat
+            dnYaw = atan2(2 * (q.x * q.w + q.y * q.z), 1 - 2 * (q.z * q.z + q.w * q.w))
+            dnEvadeTimer = 0
+            controlMode = .dnOctopus
+            worldActionLine = "DN mode — high-level brain intent (60 FPS)"
+        } else {
+            controlMode = .fullPhysics
+            dnStateLabel = "physics"
+            worldActionLine = "100% mode — full 102-joint physics"
+        }
+    }
+
+    /// Lightweight octopus/DN step: skips the heavy 102-joint CPU solver while
+    /// keeping the real connectome, real 3D compound eyes, and real odor plume
+    /// running. Behavior responds directly to real neural/sensory signals.
+    private func stepDNMode(dt: Double) {
+        let nowLumL = eyeCapture?.leftLuminance ?? prevEyeLumL
+        let nowLumR = eyeCapture?.rightLuminance ?? prevEyeLumR
+        let dL = nowLumL - prevEyeLumL
+        let dR = nowLumR - prevEyeLumR
+        prevEyeLumL = nowLumL
+        prevEyeLumR = nowLumR
+
+        // Real visual looming detector from the two outward compound eyes
+        if (dL < -0.055 || dR < -0.055) && dnEvadeTimer <= 0 {
+            dnEvadeTimer = 0.65
+            dnEvadeTurn = (dL < dR) ? -1.0 : 1.0 // turn away from the darker side
+        }
+
+        // Real neural arousal from connectome firing rate (clamped 0...1)
+        let spk = Double(engine?.stats.spikesPerSecond ?? 0)
+        let arousal = min(1.0, max(0.0, spk / 400_000.0))
+
+        var speed = 0.0
+        var turnRate = 0.0
+
+        if dnEvadeTimer > 0 {
+            dnEvadeTimer -= dt
+            dnStateLabel = "evading looming"
+            speed = 0.34
+            turnRate = dnEvadeTurn * 2.8
+        } else if odorDrive > 0.08 {
+            // Steer gently toward the real odor source (banana dish)
+            let toFood = world.odorField.source - dnPos
+            let desiredYaw = atan2(toFood.y, toFood.x)
+            var err = desiredYaw - dnYaw
+            while err > .pi { err -= 2 * .pi }
+            while err < -.pi { err += 2 * .pi }
+            let dist = (toFood.x * toFood.x + toFood.y * toFood.y).squareRoot()
+            if dist < 0.14 {
+                dnStateLabel = "at food (smelling)"
+                speed = 0.0
+                turnRate = err * 1.4
+            } else {
+                dnStateLabel = "foraging → food"
+                speed = 0.16 + 0.10 * min(1.0, odorDrive)
+                turnRate = max(-2.2, min(2.2, err * 2.4))
+            }
+        } else if arousal > 0.25 {
+            dnStateLabel = "exploring"
+            speed = 0.10 * arousal
+            let eyeBias = Double(nowLumR - nowLumL)
+            turnRate = max(-1.2, min(1.2, eyeBias * 1.8))
+        } else {
+            dnStateLabel = "idle"
+            speed = 0.0
+            turnRate = 0.0
+        }
+
+        dnYaw += turnRate * dt
+        dnPos.x += cos(dnYaw) * speed * dt
+        dnPos.y += sin(dnYaw) * speed * dt
+
+        // Keep comfortably inside the terrarium glass dome
+        let r = (dnPos.x * dnPos.x + dnPos.y * dnPos.y).squareRoot()
+        let maxR = 0.50
+        if r > maxR {
+            dnPos.x *= maxR / r
+            dnPos.y *= maxR / r
+            dnYaw += .pi * 0.45 * dt
+        }
+    }
+
     @objc private func tick(_ l: CADisplayLink) {
         let now = l.timestamp
         let dt = last == 0 ? 0.0 : min(0.1, now - last)
         last = now
 
         if running {
-            // The body first: that writes this millisecond's organ drives, and
-            // then the connectome is stepped so those drives are what it fires
-            // on. The rates come back on the next frame's completion.
-            live.advance(wallSeconds: dt)
-            // Where the animal is, is what it smells — so the field is sampled
-            // after the body moves and before the cord is pumped.
+            if controlMode == .fullPhysics {
+                live.advance(wallSeconds: dt)
+            } else {
+                stepDNMode(dt: dt)
+            }
             sampleOdor()
             pumpCord(wallSeconds: dt)
             readGyro()
@@ -725,18 +827,42 @@ final class WorldModel: ObservableObject {
     }
 
     func render() {
-        world.apply(live: live)
-        let c = world.centre()
-        if c.x.isFinite && c.y.isFinite && c.z.isFinite {
-            rig.root.position = c
+        if controlMode == .fullPhysics {
+            if let animal = world.scene.rootNode.childNode(withName: "animal", recursively: false) {
+                animal.position = SCNVector3(0, 0, 0)
+                animal.orientation = SCNVector4(0, 0, 0, 1)
+            }
+            world.apply(live: live)
+            let c = world.centre()
+            if c.x.isFinite && c.y.isFinite && c.z.isFinite {
+                rig.root.position = c
+            }
+            rig.updateEyeCameras(bodyRot: quatToMat(live.dynamics.rootQuat))
+            rig.set(azimuth: azimuth,
+                    elevation: elevation,
+                    distance: distance / max(0.01, liveZoom),
+                    min: limits.min, max: limits.max,
+                    floorZ: Double(world.floor),
+                    targetZ: Double(c.z))
+        } else {
+            let base = world.centre()
+            if let animal = world.scene.rootNode.childNode(withName: "animal", recursively: false) {
+                let dx = Float(dnPos.x - Double(base.x))
+                let dy = Float(dnPos.y - Double(base.y))
+                animal.position = SCNVector3(dx, dy, 0)
+                let half = Float(dnYaw * 0.5)
+                animal.orientation = SCNVector4(0, 0, sinf(half), cosf(half))
+            }
+            rig.root.position = SCNVector3(Float(dnPos.x), Float(dnPos.y), base.z)
+            let rot = quatToMat(Quat(cos(dnYaw * 0.5), 0, 0, sin(dnYaw * 0.5)))
+            rig.updateEyeCameras(bodyRot: rot)
+            rig.set(azimuth: azimuth,
+                    elevation: elevation,
+                    distance: distance / max(0.01, liveZoom),
+                    min: limits.min, max: limits.max,
+                    floorZ: Double(world.floor),
+                    targetZ: Double(base.z))
         }
-        rig.updateEyeCameras(bodyRot: quatToMat(live.dynamics.rootQuat))
-        rig.set(azimuth: azimuth,
-                elevation: elevation,
-                distance: distance / max(0.01, liveZoom),
-                min: limits.min, max: limits.max,
-                floorZ: Double(world.floor),
-                targetZ: Double(world.centre().z))
     }
 
     /// Simulated seconds since the animal was stood up.
@@ -1029,8 +1155,8 @@ struct WorldScreen: View {
             Image(systemName: system)
                 .font(.system(size: 14, weight: .semibold))
                 .foregroundStyle(.primary)
-                .frame(width: 34, height: 34)
-                .background(.ultraThinMaterial, in: Circle())
+                .frame(width: 36, height: 36)
+                .liquidGlassCircle(interactive: true)
         }
     }
 
@@ -1196,9 +1322,36 @@ struct DraggablePane<Content: View>: View {
 
 struct WorldHUD: View {
     @ObservedObject var model: WorldModel
+    @State private var expanded = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
+        VStack(alignment: .leading, spacing: expanded ? 4 : 0) {
+            Button {
+                withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                    expanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(model.running ? Color.green : Color.secondary)
+                        .frame(width: 7, height: 7)
+                    Text(model.controlMode == .dnOctopus
+                         ? "DN · \(model.dnStateLabel) · \(BuildStamp.short)"
+                         : String(format: "%d/6 ขา · %.2f× · %@",
+                                  model.live.feetDown, model.live.realtime,
+                                  BuildStamp.short))
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                    Image(systemName: expanded ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+                .foregroundStyle(.primary)
+            }
+            .buttonStyle(.plain)
+
+            if expanded {
+            VStack(alignment: .leading, spacing: 2) {
             // The build number rides on this line because this screen is the
             // one being looked at when the question is "is this the new
             // build?" — see `BuildStamp` in ContentView.swift.
@@ -1299,9 +1452,12 @@ struct WorldHUD: View {
         .lineLimit(1)
         .minimumScaleFactor(0.72)
         .foregroundStyle(.primary)
-        .padding(.horizontal, 11)
-        .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .padding(.top, 2)
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, expanded ? 9 : 7)
+        .liquidGlassRounded(expanded ? 16 : 22, interactive: true)
     }
 
     private func line(_ text: String) -> some View {
@@ -1344,6 +1500,14 @@ struct WorldTransport: View {
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
 
+                Button { model.toggleControlMode() } label: {
+                    Text(model.controlMode.rawValue)
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(model.controlMode == .dnOctopus ? .indigo : .secondary)
+                .controlSize(.mini)
+
                 Text(String(format: "%.2f×", model.live.realtime))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
@@ -1364,8 +1528,9 @@ struct WorldTransport: View {
             }
         }
         .minimumScaleFactor(0.8)
-        .padding(12)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .liquidGlassRounded(22)
     }
 }
 
