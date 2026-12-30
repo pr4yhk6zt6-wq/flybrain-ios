@@ -39,12 +39,17 @@ jobs:
         run: python3 -m pip install --quiet -r requirements.txt
 
       # ---------------------------------------------------------------- data
+      # Key bumped 2026-12-30: the upstream files are overwritten in place
+      # (Princeton edge list re-exported June 2026, meta feather rebuilt
+      # 2026-12-28). The downloads are hash-pinned in tools/download_banc.sh,
+      # so the cache key moves with them — a stale "banc-888-v1" cache is what
+      # kept a green build running on data no fresh download reproduces.
       - name: Cache BANC v888
         id: banc-cache
         uses: actions/cache@v4
         with:
           path: data/banc
-          key: banc-888-v1
+          key: banc-888-v2
 
       - name: Download BANC v888 (brain + ventral nerve cord)
         if: steps.banc-cache.outputs.cache-hit != 'true'

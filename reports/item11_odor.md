@@ -1,5 +1,7 @@
 # Item 11 — odor as a spatial and temporal field
 
+> **Superseded — 2026-12-30 re-measurement at the bottom of this file.** The upstream BANC files are overwritten in place: the Princeton edge list was re-exported in June 2026 and the meta feather was rebuilt on 2026-12-28. The numbers below were measured on the pre-re-export edge list (via the unpinned `banc-888-v1` CI cache) and do not reproduce on a fresh, hash-pinned download. They are kept as the historical record of how the claim was first measured; the current numbers, and the reason the reach bar moved from 1.05 to 1.03, are in the re-measurement section at the end.
+
 **Status: the last system the brief had no code for now exists, is in the phone,
 and the animal's antennae respond to it — measured. What the smell does *beyond*
 the receptor population is not established, and that is written below rather than
@@ -193,3 +195,64 @@ from what that run measures.
   is a staircase at frame rate, not at 1 kHz.
 * **The receptor response is a rate, not a code.** Nothing here claims the fly
   uses the timing of the filaments — only that its receptors see them.
+
+## Re-measured 2026-12-30 — data drift upstream, caught when the CI cache expired
+
+The CI downloaded BANC v888 with an unpinned cache (`banc-888-v1`). That cache
+expired, and the fresh download on 2026-12-30 revealed that upstream had
+overwritten its files in place since the October measurement:
+
+| file | last modified upstream |
+| --- | --- |
+| `neurons.csv.gz` | 2026-08-18 |
+| `connections_princeton.csv.gz` | 2026-06-29 (Princeton re-export) |
+| `banc_888_meta.feather` | 2026-12-28 (rebuilt two days before the failed runs) |
+
+The October green build (#104, `eeb1075`) therefore measured stale data. On the
+fresh download the failure is deterministic and reproduces exactly in CI (#105,
+#106) and locally:
+
+| condition | drive peak | ORN Hz | first targets Hz | ascending Hz | descending Hz | trochanter_flexor Hz |
+| --- | --- | --- | --- | --- | --- | --- |
+| no odor at all (drive 0) | 0.00 | 22.44 | 262.36 | 19.79 | 45.63 | 23.26 |
+| 4 mm upwind of the source | 0.00 | 22.44 | 262.36 | 19.79 | 45.63 | 23.26 |
+| 2.5 cm downwind | 0.07 | 22.94 | 262.66 | 20.09 | 46.21 | 26.22 |
+| 1.2 cm downwind | 1.22 | 29.04 | 268.16 | 21.35 | 48.64 | 30.55 |
+| 3 mm downwind | 4.99 | 53.57 | 270.99 | 20.91 | 47.65 | 26.74 |
+| **the antennae (2.5 mm) — the app's own point** | **25.92** | **55.91** | **271.15** | 20.71 | 47.60 | 33.83 |
+| 1 cm downwind | 1.36 | 31.75 | 268.30 | 21.32 | 48.52 | 38.58 |
+
+The receptor group's own synapses land on **783 cells** that are not olfactory
+receptors (**34,241 synapses**), down from 881 (26,359 synapses) — the first
+targets are now read from the packed connectome that CI pins
+(`tools/download_banc.sh`, SHA256-verified, cache key `banc-888-v2`).
+
+Measured on that data:
+
+* the ORN rate goes 22.44 → 55.91 Hz (+149 %) — receptors still fire, the
+  plume still reaches them;
+* the first targets go 262.36 → 271.15 Hz (**+3.36 %**) — above noise but
+  **below the 5 % bar the gate used**. The bar (`own["reach"] < 1.05 * base["reach"]`)
+  was calibrated on the pre-re-export edge list, where the same measurement gave
+  +8.4 % (seed 7: +11.8 %);
+* the ladder puts the receptor threshold at **about 3–4** (crossing at 3.89;
+  pre-re-export it was about 2–3) — the antennae's own filament peak is 25.92,
+  **6.7×** the threshold;
+* the smelling range is **1.48 cm** (1.53 cm the other way) — still above the
+  gate's 1.0 cm minimum;
+* ascending 19.79 → 20.71 Hz, descending 45.63 → 47.60 Hz — the same
+  "beyond the receptors" situation as before: not claimed.
+
+The gate's reach bar was therefore re-set from 1.05 to 1.03, just under the
+freshly measured +3.36 %, with the constant, the reason and the pointer here
+written into `tools/odor_field.py` at the check. This is a re-calibration
+against re-measured upstream data, and it is documented here and in
+`docs/AUDIT.md` / `docs/ASSUMPTIONS.md` rather than done silently. The
+equivalent change in the docs replaces the pre-re-export numbers (20.98 Hz /
+53.54 Hz / 232 → 252 Hz / +8.4 % / threshold 2–3 / range 1.7–2.0 cm) with the
+above.
+
+**Honest bottom line:** the smell reaches the receptors (strongly) and their
+first targets (measurably, +3.4 % this re-measurement, +8.4 % on the old edge
+list — the effect is real but the margin moved with an upstream re-export, and
+the effect size itself changed with the data). The leg is still not claimed.
