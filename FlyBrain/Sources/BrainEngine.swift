@@ -101,9 +101,11 @@ final class BrainEngine: ObservableObject {
     /// would stop with it. This is the headless pump — the same kernels, no
     /// drawable — for the screen whose subject is the animal and not the cloud.
     @discardableResult
-    func pump(count steps: Int) -> Int {
+    func pump(count steps: Int,
+              leftEye: MTLTexture? = nil,
+              rightEye: MTLTexture? = nil) -> Int {
         guard isReady, let sim = simulation, !isPaused, steps > 0 else { return 0 }
-        sim.step(count: steps, leftEye: nil, rightEye: nil)
+        sim.step(count: steps, leftEye: leftEye, rightEye: rightEye)
         return steps
     }
 

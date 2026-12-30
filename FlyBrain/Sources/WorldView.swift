@@ -22,6 +22,8 @@
 import SwiftUI
 import SceneKit
 import QuartzCore
+import Metal
+import UIKit
 
 // MARK: - The three cameras
 
@@ -85,16 +87,56 @@ final class WorldRig {
         let base = (0.03 * 0.03 + 0.30 * 0.30 + 0.05 * 0.05).squareRoot()
         let s = paneDistance / base
         camera(main, CGFloat(mainFov), SCNVector3(0.40, -0.30, 0.25))
-        camera(left, CGFloat(paneFov),
-               SCNVector3(Float(0.03 * s), Float(0.30 * s), Float(0.05 * s)))
-        camera(right, CGFloat(paneFov),
-               SCNVector3(Float(0.03 * s), Float(-0.30 * s), Float(0.05 * s)))
+        // Both eye panes are TRUE first-person compound-eye cameras looking OUTWARD
+        // from the fly's head (forward-left and forward-right), never back at its own face.
+        setupEyeCamera(left, fov: 92)
+        setupEyeCamera(right, fov: 92)
+        updateEyeCameras(bodyRot: .identity)
+    }
+
+    private func setupEyeCamera(_ n: SCNNode, fov: CGFloat) {
+        let c = SCNCamera()
+        c.fieldOfView = fov
+        c.zNear = 0.015          // starts just outside the compound eye surface
+        c.zFar = 6.0
+        n.camera = c
+        root.addChildNode(n)
+    }
+
+    /// Position and orient both compound-eye cameras outward in the fly's head frame.
+    /// Local fly frame: +x = forward, +y = left, +z = up.
+    func updateEyeCameras(bodyRot: Mat3) {
+        let yawRad = 52.0 * Double.pi / 180.0
+        let pitchZ = -0.08
+        let eyes: [(SCNNode, Double)] = [(left, 1.0), (right, -1.0)]
+        for (node, side) in eyes {
+            let localPos = Vec3(0.145, side * 0.062, 0.042)
+            let wp = bodyRot * localPos
+            node.position = SCNVector3(Float(wp.x), Float(wp.y), Float(wp.z))
+
+            // Outward viewing direction (camera -z points along `forward`)
+            let localFwd = Vec3(cos(yawRad), side * sin(yawRad), pitchZ)
+            let fwd = bodyRot * localFwd
+            let fl = max(1e-9, fwd.length)
+            let f = fwd * (1.0 / fl)
+            let zAxis = f * -1.0
+            let worldUp = Vec3(0, 0, 1)
+            var xAxis = cross(worldUp, zAxis)
+            if xAxis.length < 1e-6 {
+                xAxis = bodyRot * Vec3(0, 1, 0)
+            } else {
+                xAxis = xAxis * (1.0 / xAxis.length)
+            }
+            let yAxis = cross(zAxis, xAxis)
+            let q = quatFromMat(Mat3(columns: (xAxis, yAxis, zAxis)))
+            node.orientation = SCNVector4(Float(q.x), Float(q.y), Float(q.z), Float(q.w))
+        }
     }
 
     private func camera(_ n: SCNNode, _ fov: CGFloat, _ at: SCNVector3) {
         let c = SCNCamera()
         c.fieldOfView = fov
-        c.zNear = 0.002          // the animal is millimetres long; the
+        c.zNear = 0.015          // crisp depth precision; avoids z-fighting
         c.zFar = 6.0             // default far plane is a hundred metres
         n.camera = c
         n.position = at
@@ -354,6 +396,9 @@ final class WorldModel: ObservableObject {
     /// Set when the connectome has no olfactory group: the world still has a
     /// smell, but this build has no antenna to receive it.
     @Published private(set) var odorNote = ""
+    /// Live status proving the brain is fed by the 3D world eye cameras.
+    @Published private(set) var eyeVisionLine = "eyes: waiting for world frame"
+    private var eyeCapture: WorldEyeCapture?
 
     /// The body's rotation as the halteres report it, degrees per second, body
     /// frame: `(roll, pitch, yaw)` about the fly's own axes. This is a *sensed*
@@ -467,8 +512,19 @@ final class WorldModel: ObservableObject {
         // A frame may ask for at most the cord's nominal rate plus a fifth, so a
         // long frame (a rotation, a background app coming back) cannot turn into
         // a hundred-step catch-up that stalls the next one.
+        if eyeCapture == nil {
+            eyeCapture = WorldEyeCapture(device: engine.device, scene: world.scene)
+        }
+        let nowWall = CFAbsoluteTimeGetCurrent()
+        let (leftEyeTex, rightEyeTex) = eyeCapture?.captureIfNeeded(
+            leftCamera: rig.left, rightCamera: rig.right, now: nowWall) ?? (nil, nil)
+        if let ec = eyeCapture, ec.framesCaptured > 0 {
+            eyeVisionLine = String(format: "eyes seeing world · L %.2f R %.2f (%d frames)",
+                                   ec.leftLuminance, ec.rightLuminance, ec.framesCaptured)
+        }
         let affordable = Int((wallSeconds * 1000.0 * 1.2).rounded(.up))
-        engine.pump(count: min(cordStepsPerFrame, max(1, affordable)))
+        engine.pump(count: min(cordStepsPerFrame, max(1, affordable)),
+                    leftEye: leftEyeTex, rightEye: rightEyeTex)
 
         // Adapt on what the connectome actually managed over the last window, so
         // a slow phone runs the cord slowly and says so rather than pretending.
@@ -590,7 +646,11 @@ final class WorldModel: ObservableObject {
 
     func render() {
         world.apply(live: live)
-        rig.root.position = world.centre()
+        let c = world.centre()
+        if c.x.isFinite && c.y.isFinite && c.z.isFinite {
+            rig.root.position = c
+        }
+        rig.updateEyeCameras(bodyRot: quatToMat(live.dynamics.rootQuat))
         rig.set(azimuth: azimuth,
                 elevation: elevation,
                 distance: distance / max(0.01, liveZoom),
@@ -608,6 +668,101 @@ final class WorldModel: ObservableObject {
     var eyeHeightCM: Double {
         let d = distance / max(0.01, liveZoom)
         return Double(world.centre().z) + d * sin(elevation) - Double(world.floor)
+    }
+}
+
+
+/// Captures the exact same outward 3D view shown in the `left eye` and
+/// `right eye` panes and writes it into two tiny `.r8Unorm` luminance textures
+/// so the brain's `sampleRetina` kernel genuinely sees the simulated world.
+final class WorldEyeCapture {
+    let width = 64
+    let height = 48
+    private let renderer: SCNRenderer
+    private let leftTex: MTLTexture?
+    private let rightTex: MTLTexture?
+    private var rgbaBuf: [UInt8]
+    private var lumaBuf: [UInt8]
+    private(set) var leftLuminance: Float = 0
+    private(set) var rightLuminance: Float = 0
+    private(set) var framesCaptured: Int = 0
+    private var lastCaptureTime: CFTimeInterval = 0
+    private let minInterval: CFTimeInterval = 1.0 / 12.0   // ~12 Hz, gentle on A13
+
+    init(device: MTLDevice, scene: SCNScene) {
+        self.renderer = SCNRenderer(device: device, options: nil)
+        self.renderer.scene = scene
+        self.renderer.autoenablesDefaultLighting = false
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
+        desc.usage = [.shaderRead]
+        self.leftTex = device.makeTexture(descriptor: desc)
+        self.rightTex = device.makeTexture(descriptor: desc)
+        self.rgbaBuf = [UInt8](repeating: 0, count: width * height * 4)
+        self.lumaBuf = [UInt8](repeating: 0, count: width * height)
+    }
+
+    /// Returns the latest `(left, right)` eye luminance textures. Captures a
+    /// fresh pair from `leftCamera` / `rightCamera` at most ~12 Hz.
+    func captureIfNeeded(leftCamera: SCNNode,
+                         rightCamera: SCNNode,
+                         now: CFTimeInterval) -> (MTLTexture?, MTLTexture?) {
+        if now - lastCaptureTime >= minInterval || framesCaptured == 0 {
+            lastCaptureTime = now
+            let time = CACurrentMediaTime()
+            if let lt = leftTex {
+                leftLuminance = renderEye(camera: leftCamera, into: lt, at: time)
+            }
+            if let rt = rightTex {
+                rightLuminance = renderEye(camera: rightCamera, into: rt, at: time)
+            }
+            framesCaptured &+= 1
+        }
+        return (leftTex, rightTex)
+    }
+
+    private func renderEye(camera: SCNNode,
+                           into tex: MTLTexture,
+                           at time: CFTimeInterval) -> Float {
+        renderer.pointOfView = camera
+        let size = CGSize(width: width, height: height)
+        let img = renderer.snapshot(atTime: time, with: size, antialiasingMode: .none)
+        guard let cg = img.cgImage else { return 0 }
+        let colorSpace = CGColorSpaceCreateDeviceRGB()
+        let ok = rgbaBuf.withUnsafeMutableBytes { raw -> Bool in
+            guard let base = raw.baseAddress,
+                  let ctx = CGContext(data: base,
+                                      width: width,
+                                      height: height,
+                                      bitsPerComponent: 8,
+                                      bytesPerRow: width * 4,
+                                      space: colorSpace,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            else { return false }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+            return true
+        }
+        guard ok else { return 0 }
+
+        var sum: Int = 0
+        let count = width * height
+        for i in 0..<count {
+            let r = Int(rgbaBuf[i * 4 + 0])
+            let g = Int(rgbaBuf[i * 4 + 1])
+            let b = Int(rgbaBuf[i * 4 + 2])
+            let y = (77 * r + 150 * g + 29 * b) >> 8
+            lumaBuf[i] = UInt8(clamping: y)
+            sum += y
+        }
+        lumaBuf.withUnsafeBytes { raw in
+            if let base = raw.baseAddress {
+                tex.replace(region: MTLRegionMake2D(0, 0, width, height),
+                            mipmapLevel: 0,
+                            withBytes: base,
+                            bytesPerRow: width)
+            }
+        }
+        return Float(sum) / Float(count) / 255.0
     }
 }
 
@@ -992,6 +1147,7 @@ struct WorldHUD: View {
             line(String(format: "odor %.3f at the antennae · drive %.2f%@",
                         model.odorConcentration, model.odorDrive,
                         model.odorNote.isEmpty ? "" : " · \(model.odorNote)"))
+            line(model.eyeVisionLine)
             // The wings: what the flight muscles are being driven at, what
             // stroke that buys, and what the air gives back. `lift/weight` is
             // the number the animal is judged on — it has to be able to carry

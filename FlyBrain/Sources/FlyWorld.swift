@@ -338,7 +338,8 @@ final class FlyWorld: @unchecked Sendable {
                 idx.reserveCapacity(fn * 3)
                 for k in 0..<(fn * 3) {
                     let global = Int(idxIn[nV * 6 + fo * 3 + k])
-                    idx.append(UInt32(truncatingIfNeeded: global - vo))
+                    let local = global - vo
+                    idx.append((local >= 0 && local < vn) ? UInt32(local) : 0)
                 }
 
                 let vs = SCNGeometrySource(

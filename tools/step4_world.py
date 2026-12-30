@@ -343,14 +343,20 @@ def weld(verts, faces, grid):
     together is not simplification — it is the same surface — and it is what
     makes the animal small enough to load in a browser.
     """
-    q = np.floor(np.asarray(verts) / grid).astype(np.int64)
-    _, inv = np.unique(q, axis=0, return_inverse=True)
+    verts_arr = np.asarray(verts)
+    q = np.floor(verts_arr / grid).astype(np.int64)
+    # first_idx maps each unique-voxel id back to its representative vertex in
+    # verts_arr; indexing raw verts_arr with `used` scrambled every triangle.
+    _, first_idx, inv = np.unique(q, axis=0, return_index=True, return_inverse=True)
+    verts_welded = verts_arr[first_idx]
     f = inv[np.asarray(faces)]
     f = f[(f[:, 0] != f[:, 1]) & (f[:, 1] != f[:, 2]) & (f[:, 0] != f[:, 2])]
     if not len(f):
-        return np.zeros((0, 3), "float32"), np.zeros((0, 3), "int32")
+        return (np.zeros((0, 3), "float32"),
+                np.zeros((0, 3), "int32"),
+                np.zeros((0, 3), "float32"))
     used, remap = np.unique(f, return_inverse=True)
-    v = np.asarray(verts)[used].astype(np.float32)
+    v = verts_welded[used].astype(np.float32)
     # smooth normals, averaged over the faces that now share each point
     n = np.zeros_like(v, dtype=np.float64)
     tri = v[remap].reshape(-1, 3, 3).astype(np.float64)
