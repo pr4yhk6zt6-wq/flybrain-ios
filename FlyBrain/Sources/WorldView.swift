@@ -420,8 +420,10 @@ final class WorldModel: ObservableObject {
     private func attachCord() {
         guard cord == nil, let engine, engine.isReady,
               let sim = engine.simulation else {
-            if engine == nil || engine?.isReady != true {
+            if engine == nil {
                 cordLine = "no connectome loaded — muscle tone only"
+            } else if engine?.isReady != true {
+                cordLine = "connecting spinal cord… (loading connectome)"
             }
             return
         }
@@ -677,8 +679,8 @@ struct WorldScreen: View {
     @StateObject private var model: WorldModel
     /// The previous orbit event's translation, so the camera gets deltas.
     @State private var lastDrag = CGSize.zero
-    @State private var leftOffset = CGSize(width: -104, height: 120)
-    @State private var rightOffset = CGSize(width: 104, height: 120)
+    @State private var leftOffset = CGSize(width: -118, height: 220)
+    @State private var rightOffset = CGSize(width: 118, height: 220)
     @State private var showPanes = true
     /// Measured, not assumed: the bars report their own heights and the panes
     /// are confined to the gap between them.
@@ -687,7 +689,7 @@ struct WorldScreen: View {
 
     /// The floating panes are one size, fixed here and used by everything that
     /// has to reason about where they fit.
-    private static let paneSize = CGSize(width: 134, height: 106)
+    private static let paneSize = CGSize(width: 118, height: 92)
     private static let paneGap: CGFloat = 8
 
     init(world: FlyWorld, live: FlyLiveBody, engine: BrainEngine?,

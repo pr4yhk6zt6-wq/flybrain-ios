@@ -671,6 +671,19 @@ final class FlyCord {
             }
     }
 
+    /// Highest active muscle/pool excitation for HUD observability (item 22).
+    var peakExcitationSummary: String {
+        guard phase == .running, !pools.isEmpty, !activation.isEmpty else { return "" }
+        let n = min(pools.count, activation.count)
+        guard let bestIdx = (0..<n).max(by: { activation[$0] < activation[$1] }) else { return "" }
+        let p = pools[bestIdx]
+        let pct = Int((activation[bestIdx] * 100.0).rounded())
+        let hz = poolRateHz.indices.contains(bestIdx) ? poolRateHz[bestIdx] : 0
+        let parts = p.group.split(separator: ":")
+        let leg = parts.count > 1 ? String(parts[1]) : "?"
+        return String(format: " · peak %@ %@ %d%% (%.0f Hz)", leg, p.name, pct, hz)
+    }
+
     /// One line for the HUD: the state of the loop, in the animal's terms.
     var summary: String {
         switch phase {
@@ -690,10 +703,11 @@ final class FlyCord {
             // read as an animal in the air.
             let touch = settings.channels.contains("tactile")
                 ? String(format: " · touch %d/6", touchFeetDown) : ""
-            return String(format: "%d/%d pools · %.1f Hz · desc %.1f Hz (tone %.1f) · organs %.1f Hz%@ · %@",
+            return String(format: "%d/%d pools · %.1f Hz · desc %.1f Hz (tone %.1f) · organs %.1f Hz%@%@ · %@",
                           activePools, pools.count, meanPoolHz,
                           descendingRateHz, descendingDrive, organRateHz,
                           touch,
+                          peakExcitationSummary,
                           settings.channels.sorted().joined(separator: "+"))
         }
     }

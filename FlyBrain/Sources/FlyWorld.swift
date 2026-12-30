@@ -425,7 +425,7 @@ final class FlyWorld: @unchecked Sendable {
         key.light = SCNLight()
         key.light?.type = .directional
         key.light?.intensity = 1300
-        key.light?.color = UIColor.white
+        key.light?.color = UIColor(red: 1.0, green: 0.97, blue: 0.91, alpha: 1)
         key.position = SCNVector3(0.35, -0.6, 0.9)
         scene.rootNode.addChildNode(key)
 
@@ -447,6 +447,63 @@ final class FlyWorld: @unchecked Sendable {
 
         scene.background.contents = UIColor(red: 0.965, green: 0.957,
                                             blue: 0.949, alpha: 1)
+        FlyWorld.dressTerrariumRim(in: scene, z: floorZ)
+    }
+
+    /// Lightweight perimeter landmarks (moss tufts, pebbles, glass dome ring)
+    /// placed cleanly outside the 0.6 cm walking grid so nothing crowds the
+    /// animal while grounding the world visually (item 18).
+    private static func dressTerrariumRim(in scene: SCNScene, z: Float) {
+        let rim = SCNNode()
+        rim.name = "terrarium_rim"
+
+        // Subtle glass dome rim sitting on the floor plane (z-up -> rotate X 90 deg)
+        let ring = SCNTorus(ringRadius: 0.66, pipeRadius: 0.008)
+        let ringMat = SCNMaterial()
+        ringMat.diffuse.contents = UIColor(red: 0.72, green: 0.78, blue: 0.82, alpha: 0.45)
+        ringMat.roughness.contents = 0.25
+        ring.materials = [ringMat]
+        let ringNode = SCNNode(geometry: ring)
+        ringNode.eulerAngles = SCNVector3(Float.pi / 2, 0, 0)
+        ringNode.position = SCNVector3(0, 0, z + 0.004)
+        rim.addChildNode(ringNode)
+
+        // Small moss tufts around the outer perimeter
+        let mossCoords: [(Float, Float, Float)] = [
+            (-0.48, -0.34, 0.055), (-0.52, 0.24, 0.048), (0.46, -0.36, 0.052),
+            (0.51, 0.28, 0.058), (0.04, -0.58, 0.062), (-0.18, 0.56, 0.046)
+        ]
+        for (i, (mx, my, r)) in mossCoords.enumerated() {
+            let tuft = SCNSphere(radius: CGFloat(r))
+            let mat = SCNMaterial()
+            let g = CGFloat(0.42 + Double(i % 3) * 0.06)
+            mat.diffuse.contents = UIColor(red: g * 0.66, green: g, blue: g * 0.44, alpha: 1)
+            mat.roughness.contents = 0.96
+            tuft.materials = [mat]
+            let n = SCNNode(geometry: tuft)
+            n.scale = SCNVector3(1.25, 1.05, 0.36)
+            n.position = SCNVector3(mx, my, z + r * 0.22)
+            rim.addChildNode(n)
+        }
+
+        // Smooth river pebbles tucked along the edge
+        let pebbles: [(Float, Float, Float)] = [
+            (-0.36, 0.48, 0.028), (0.34, 0.49, 0.034), (0.56, -0.06, 0.026),
+            (-0.56, -0.05, 0.030), (0.22, -0.54, 0.025)
+        ]
+        for (i, (px, py, r)) in pebbles.enumerated() {
+            let peb = SCNSphere(radius: CGFloat(r))
+            let mat = SCNMaterial()
+            mat.diffuse.contents = UIColor(white: CGFloat(0.62 + Double(i % 3) * 0.07), alpha: 1)
+            mat.roughness.contents = 0.6
+            peb.materials = [mat]
+            let n = SCNNode(geometry: peb)
+            n.scale = SCNVector3(1.2, 0.9, 0.42)
+            n.position = SCNVector3(px, py, z + r * 0.26)
+            rim.addChildNode(n)
+        }
+
+        scene.rootNode.addChildNode(rim)
     }
 
     // MARK: - Posing
@@ -563,16 +620,44 @@ final class FlyWorld: @unchecked Sendable {
     /// you can see rather than a number in a corner of the screen.
     private static func markOdor(in scene: SCNScene, at source: SIMD3<Double>,
                                 z: Float) {
-        let disc = SCNCylinder(radius: 0.045, height: 0.0008)
-        let material = SCNMaterial()
-        material.lightingModel = .constant
-        material.diffuse.contents = UIColor(red: 0.36, green: 0.62, blue: 0.38,
-                                            alpha: 1)
-        disc.materials = [material]
-        let node = SCNNode(geometry: disc)
-        node.name = "odor_source"
-        node.position = SCNVector3(Float(source.x), Float(source.y), z + 0.0004)
-        scene.rootNode.addChildNode(node)
+        let group = SCNNode()
+        group.name = "odor_source"
+        group.position = SCNVector3(Float(source.x), Float(source.y), z)
+
+        // Subtle odor halo ring on the floor
+        let halo = SCNCylinder(radius: 0.068, height: 0.0008)
+        let haloMat = SCNMaterial()
+        haloMat.lightingModel = .constant
+        haloMat.diffuse.contents = UIColor(red: 0.36, green: 0.62, blue: 0.38, alpha: 0.35)
+        halo.materials = [haloMat]
+        let haloNode = SCNNode(geometry: halo)
+        haloNode.eulerAngles = SCNVector3(Float.pi / 2, 0, 0)
+        haloNode.position = SCNVector3(0, 0, 0.0004)
+        group.addChildNode(haloNode)
+
+        // Tiny ceramic dish
+        let dish = SCNCylinder(radius: 0.044, height: 0.010)
+        let dishMat = SCNMaterial()
+        dishMat.diffuse.contents = UIColor(red: 0.89, green: 0.87, blue: 0.81, alpha: 1)
+        dishMat.roughness.contents = 0.4
+        dish.materials = [dishMat]
+        let dishNode = SCNNode(geometry: dish)
+        dishNode.eulerAngles = SCNVector3(Float.pi / 2, 0, 0)
+        dishNode.position = SCNVector3(0, 0, 0.005)
+        group.addChildNode(dishNode)
+
+        // Sliced banana bait centered on the odor source
+        let banana = SCNCylinder(radius: 0.030, height: 0.014)
+        let bananaMat = SCNMaterial()
+        bananaMat.diffuse.contents = UIColor(red: 0.96, green: 0.90, blue: 0.56, alpha: 1)
+        bananaMat.roughness.contents = 0.65
+        banana.materials = [bananaMat]
+        let bananaNode = SCNNode(geometry: banana)
+        bananaNode.eulerAngles = SCNVector3(Float.pi / 2, 0, 0)
+        bananaNode.position = SCNVector3(0, 0, 0.015)
+        group.addChildNode(bananaNode)
+
+        scene.rootNode.addChildNode(group)
     }
 
     /// Where the animal is, so a camera can keep it in frame.
