@@ -55,7 +55,7 @@ struct OdorField {
         var baselineDrive = 45.0
     }
 
-    let p: Params
+    var p: Params
     /// Unit wind: the direction the smell travels in.
     let windHat: SIMD3<Double>
 
@@ -85,6 +85,10 @@ struct OdorField {
 
     /// Where the odor comes from, so the world can draw it.
     var source: SIMD3<Double> { p.source }
+
+    mutating func moveSource(to newSource: SIMD3<Double>) {
+        p.source = newSource
+    }
 
     /// Downwind distance and crosswind radius of a point relative to the
     /// source, and whether the point is downwind at all. A plume does not

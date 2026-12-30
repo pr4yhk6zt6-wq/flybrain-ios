@@ -399,6 +399,14 @@ final class WorldModel: ObservableObject {
     /// Live status proving the brain is fed by the 3D world eye cameras.
     @Published private(set) var eyeVisionLine = "eyes: waiting for world frame"
     private var eyeCapture: WorldEyeCapture?
+    private var loomingNode: SCNNode?
+    private var loomingStart: CFTimeInterval = 0
+    private var loomingOrigin = SIMD3<Double>.zero
+    private var loomingTarget = SIMD3<Double>.zero
+    private let loomingDuration: CFTimeInterval = 0.45
+    private var foodSpotIndex = 0
+    @Published private(set) var worldActionLine = ""
+
 
     /// The body's rotation as the halteres report it, degrees per second, body
     /// frame: `(roll, pitch, yaw)` about the fly's own axes. This is a *sensed*
@@ -569,6 +577,77 @@ final class WorldModel: ObservableObject {
     private var lastCordAdapt: CFTimeInterval = 0
     private var lastCordPulse = 0
 
+
+    /// Place the real banana dish + odor source at a new spot near the fly.
+    /// No scripted eating or walking — the fly senses it strictly through its
+    /// antennae (`OdorField`) and outward 3D compound eyes (`WorldEyeCapture`).
+    func dropFood() {
+        let c = world.centre()
+        let bodyRot = quatToMat(live.dynamics.rootQuat)
+        let offsets: [Vec3] = [
+            Vec3(0.24, 0.0, 0.0),    // straight ahead
+            Vec3(0.22, 0.14, 0.0),   // front-left
+            Vec3(0.22, -0.14, 0.0),  // front-right
+            Vec3(0.16, 0.0, 0.0),    // close in front
+        ]
+        let local = offsets[foodSpotIndex % offsets.count]
+        foodSpotIndex &+= 1
+        let off = bodyRot * local
+        let target = SIMD3<Double>(Double(c.x) + off.x,
+                                   Double(c.y) + off.y,
+                                   Double(world.floor))
+        world.placeFood(at: target)
+        worldActionLine = "food placed — antennae & eyes sense it"
+    }
+
+    /// Launch a real dark looming sphere straight toward the fly's head so both
+    /// compound eyes see an expanding shadow through `WorldEyeCapture`.
+    /// Zero scripted escape — any reaction comes purely from the connectome.
+    func throwObject() {
+        let c = world.centre()
+        let bodyRot = quatToMat(live.dynamics.rootQuat)
+        let side: Double = Bool.random() ? 0.10 : -0.10
+        let localStart = Vec3(0.55, side, 0.06)
+        let localEnd = Vec3(0.08, 0.0, 0.03)
+        let ws = bodyRot * localStart
+        let we = bodyRot * localEnd
+        loomingOrigin = SIMD3<Double>(Double(c.x) + ws.x, Double(c.y) + ws.y, Double(c.z) + ws.z)
+        loomingTarget = SIMD3<Double>(Double(c.x) + we.x, Double(c.y) + we.y, Double(c.z) + we.z)
+        loomingStart = CFAbsoluteTimeGetCurrent()
+
+        let node: SCNNode
+        if let existing = loomingNode {
+            node = existing
+        } else {
+            let sphere = SCNSphere(radius: 0.045)
+            let mat = SCNMaterial()
+            mat.diffuse.contents = UIColor(red: 0.12, green: 0.12, blue: 0.14, alpha: 1)
+            mat.roughness.contents = 0.5
+            sphere.materials = [mat]
+            let n = SCNNode(geometry: sphere)
+            n.name = "looming_object"
+            world.scene.rootNode.addChildNode(n)
+            loomingNode = n
+            node = n
+        }
+        node.isHidden = false
+        node.position = SCNVector3(Float(loomingOrigin.x), Float(loomingOrigin.y), Float(loomingOrigin.z))
+        worldActionLine = "object looming toward eyes"
+    }
+
+    private func updateLooming(now: CFTimeInterval) {
+        guard let node = loomingNode, !node.isHidden else { return }
+        let elapsed = now - loomingStart
+        if elapsed >= loomingDuration {
+            node.isHidden = true
+            worldActionLine = ""
+            return
+        }
+        let u = min(1.0, max(0.0, elapsed / loomingDuration))
+        let pos = loomingOrigin + (loomingTarget - loomingOrigin) * u
+        node.position = SCNVector3(Float(pos.x), Float(pos.y), Float(pos.z))
+    }
+
     @objc private func tick(_ l: CADisplayLink) {
         let now = l.timestamp
         let dt = last == 0 ? 0.0 : min(0.1, now - last)
@@ -585,6 +664,7 @@ final class WorldModel: ObservableObject {
             pumpCord(wallSeconds: dt)
             readGyro()
         }
+        updateLooming(now: CFAbsoluteTimeGetCurrent())
         render()
 
         // 60 Hz publishing would rebuild the whole HUD sixty times a second.
@@ -1148,6 +1228,9 @@ struct WorldHUD: View {
                         model.odorConcentration, model.odorDrive,
                         model.odorNote.isEmpty ? "" : " · \(model.odorNote)"))
             line(model.eyeVisionLine)
+            if !model.worldActionLine.isEmpty {
+                line(model.worldActionLine)
+            }
             // The wings: what the flight muscles are being driven at, what
             // stroke that buys, and what the air gives back. `lift/weight` is
             // the number the animal is judged on — it has to be able to carry
@@ -1247,7 +1330,21 @@ struct WorldTransport: View {
 
                 Spacer(minLength: 4)
 
-                Text(String(format: "%.2f× real time", model.live.realtime))
+                Button { model.dropFood() } label: {
+                    Label("วางอาหาร", systemImage: "leaf.fill")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Button { model.throwObject() } label: {
+                    Label("โยนวัตถุ", systemImage: "circle.fill")
+                        .font(.system(size: 10, weight: .medium))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+
+                Text(String(format: "%.2f×", model.live.realtime))
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .lineLimit(1)

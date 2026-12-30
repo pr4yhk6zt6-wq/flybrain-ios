@@ -178,7 +178,7 @@ final class FlyWorld: @unchecked Sendable {
 
     /// The smell, in the same frame as the meshes. The animal samples it at its
     /// own antennae; `WorldModel` is what actually calls it, once per frame.
-    let odorField: OdorField
+    var odorField: OdorField
     /// What the gyro is built from (`WorldView.attachCord`). Kept as the spec
     /// rather than as a `HaltereGyro`, because the cord owns the filter state.
     let haltereSpec: HaltereSpec?
@@ -409,12 +409,16 @@ final class FlyWorld: @unchecked Sendable {
     /// screen swaps between grey and white and the ground stops reading as
     /// ground. That is the other thing IMG_2715's screenshot was asked about.
     private static func dress(scene: SCNScene, floorZ: Float) {
-        let floor = SCNFloor()
-        floor.reflectivity = 0                     // no mirror: a floor, not a lake
-        floor.firstMaterial?.diffuse.contents = UIColor(white: 0.82, alpha: 1)
+        // Use SCNPlane (native XY plane, +Z normal) instead of SCNFloor (which
+        // defaults to Y-up and stood up vertically like a grey wall cutting the
+        // fly and the world in half). Sit 0.001 below the grid to prevent z-fighting.
+        let floor = SCNPlane(width: 4.0, height: 4.0)
+        floor.firstMaterial?.diffuse.contents = UIColor(white: 0.84, alpha: 1)
         floor.firstMaterial?.roughness.contents = 1.0
+        floor.firstMaterial?.isDoubleSided = false
         let floorNode = SCNNode(geometry: floor)
-        floorNode.position = SCNVector3(0, 0, floorZ)
+        floorNode.name = "floor"
+        floorNode.position = SCNVector3(0, 0, floorZ - 0.001)
         scene.rootNode.addChildNode(floorNode)
         // A grid, so the ground reads as ground and you can see the animal
         // move across it. Squares of a tenth of a body length (0.027 of the
@@ -619,6 +623,16 @@ final class FlyWorld: @unchecked Sendable {
 
     /// A disc on the floor where the odor comes from, so the smell is somewhere
     /// you can see rather than a number in a corner of the screen.
+    /// Move the real banana dish and its odor plume origin in the world.
+    /// Zero scripted eating — the fly only knows about it via real antennae
+    /// odor sampling (`odorField`) and its compound eyes (`WorldEyeCapture`).
+    func placeFood(at pos: SIMD3<Double>) {
+        odorField.moveSource(to: pos)
+        if let node = scene.rootNode.childNode(withName: "odor_source", recursively: true) {
+            node.position = SCNVector3(Float(pos.x), Float(pos.y), floorZ)
+        }
+    }
+
     private static func markOdor(in scene: SCNScene, at source: SIMD3<Double>,
                                 z: Float) {
         let group = SCNNode()
