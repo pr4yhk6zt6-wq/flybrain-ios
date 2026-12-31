@@ -458,57 +458,144 @@ final class FlyWorld: @unchecked Sendable {
     /// Lightweight perimeter landmarks (moss tufts, pebbles, glass dome ring)
     /// placed cleanly outside the 0.6 cm walking grid so nothing crowds the
     /// animal while grounding the world visually (item 18).
+    /// Native Z-up enclosed cozy room (4 walls + floor + ceiling + furniture)
+    /// built with pure SceneKit primitives so zero external GLB loader is needed.
+    /// Walls & ceiling use inward-facing single-sided planes so orbiting outside
+    /// sees cleanly inside while the fly stays enclosed within the room bounds.
     private static func dressTerrariumRim(in scene: SCNScene, z: Float) {
-        let rim = SCNNode()
-        rim.name = "terrarium_rim"
+        let room = SCNNode()
+        room.name = "closed_room_v4"
 
-        // Subtle glass dome rim sitting on the floor plane (z-up -> rotate X 90 deg)
-        let ring = SCNTorus(ringRadius: 0.66, pipeRadius: 0.008)
-        let ringMat = SCNMaterial()
-        ringMat.diffuse.contents = UIColor(red: 0.72, green: 0.78, blue: 0.82, alpha: 0.45)
-        ringMat.roughness.contents = 0.25
-        ring.materials = [ringMat]
-        let ringNode = SCNNode(geometry: ring)
-        ringNode.eulerAngles = SCNVector3(Float.pi / 2, 0, 0)
-        ringNode.position = SCNVector3(0, 0, z + 0.004)
-        rim.addChildNode(ringNode)
+        let W: Float = 2.00   // X width
+        let D: Float = 1.60   // Y depth (Z-up SceneKit)
+        let H: Float = 1.12   // Z ceiling height
+        let hx = W * 0.5
+        let hy = D * 0.5
 
-        // Small moss tufts around the outer perimeter
-        let mossCoords: [(Float, Float, Float)] = [
-            (-0.48, -0.34, 0.055), (-0.52, 0.24, 0.048), (0.46, -0.36, 0.052),
-            (0.51, 0.28, 0.058), (0.04, -0.58, 0.062), (-0.18, 0.56, 0.046)
-        ]
-        for (i, (mx, my, r)) in mossCoords.enumerated() {
-            let tuft = SCNSphere(radius: CGFloat(r))
-            let mat = SCNMaterial()
-            let g = CGFloat(0.42 + Double(i % 3) * 0.06)
-            mat.diffuse.contents = UIColor(red: g * 0.66, green: g, blue: g * 0.44, alpha: 1)
-            mat.roughness.contents = 0.96
-            tuft.materials = [mat]
-            let n = SCNNode(geometry: tuft)
-            n.scale = SCNVector3(1.25, 1.05, 0.36)
-            n.position = SCNVector3(mx, my, z + r * 0.22)
-            rim.addChildNode(n)
+        func mat(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0, rough: CGFloat = 0.85, doubleSided: Bool = false) -> SCNMaterial {
+            let m = SCNMaterial()
+            m.diffuse.contents = UIColor(red: r, green: g, blue: b, alpha: a)
+            m.roughness.contents = rough
+            m.isDoubleSided = doubleSided
+            return m
         }
 
-        // Smooth river pebbles tucked along the edge
-        let pebbles: [(Float, Float, Float)] = [
-            (-0.36, 0.48, 0.028), (0.34, 0.49, 0.034), (0.56, -0.06, 0.026),
-            (-0.56, -0.05, 0.030), (0.22, -0.54, 0.025)
-        ]
-        for (i, (px, py, r)) in pebbles.enumerated() {
-            let peb = SCNSphere(radius: CGFloat(r))
-            let mat = SCNMaterial()
-            mat.diffuse.contents = UIColor(white: CGFloat(0.62 + Double(i % 3) * 0.07), alpha: 1)
-            mat.roughness.contents = 0.6
-            peb.materials = [mat]
-            let n = SCNNode(geometry: peb)
-            n.scale = SCNVector3(1.2, 0.9, 0.42)
-            n.position = SCNVector3(px, py, z + r * 0.26)
-            rim.addChildNode(n)
+        func addBox(_ x0: Float, _ y0: Float, _ z0: Float, _ x1: Float, _ y1: Float, _ z1: Float, _ m: SCNMaterial, name: String = "") {
+            let g = SCNBox(width: CGFloat(x1 - x0), height: CGFloat(y1 - y0), length: CGFloat(z1 - z0), chamferRadius: 0)
+            g.materials = [m]
+            let n = SCNNode(geometry: g)
+            n.name = name
+            n.position = SCNVector3((x0 + x1) * 0.5, (y0 + y1) * 0.5, z + (z0 + z1) * 0.5)
+            room.addChildNode(n)
         }
 
-        scene.rootNode.addChildNode(rim)
+        func addWall(w: Float, h: Float, pos: SCNVector3, euler: SCNVector3, m: SCNMaterial, name: String) {
+            let p = SCNPlane(width: CGFloat(w), height: CGFloat(h))
+            p.materials = [m]
+            let n = SCNNode(geometry: p)
+            n.name = name
+            n.position = pos
+            n.eulerAngles = euler
+            room.addChildNode(n)
+        }
+
+        // Warm palette matching our v4 preview
+        let floorMat   = mat(0.66, 0.50, 0.34, 1.0, rough: 0.90)
+        let wallCream  = mat(0.91, 0.89, 0.84, 1.0, rough: 0.92)
+        let wallSage   = mat(0.71, 0.78, 0.72, 1.0, rough: 0.92)
+        let wallSide   = mat(0.88, 0.85, 0.80, 1.0, rough: 0.92)
+        let ceilMat    = mat(0.96, 0.95, 0.92, 1.0, rough: 0.95)
+        let trimMat    = mat(0.47, 0.36, 0.26, 1.0, rough: 0.80)
+        let winFrame   = mat(0.38, 0.28, 0.20, 1.0, rough: 0.75)
+        let winGlass   = mat(0.62, 0.83, 0.96, 0.55, rough: 0.15, doubleSided: true)
+        let rugBorder  = mat(0.48, 0.57, 0.50, 1.0, rough: 0.95)
+        let rugFill    = mat(0.79, 0.71, 0.60, 1.0, rough: 0.95)
+        let tableWood  = mat(0.52, 0.36, 0.23, 1.0, rough: 0.72)
+        let tableDark  = mat(0.32, 0.23, 0.15, 1.0, rough: 0.78)
+        let chairPad   = mat(0.83, 0.80, 0.75, 1.0, rough: 0.90)
+        let counterB   = mat(0.89, 0.90, 0.88, 1.0, rough: 0.65)
+        let counterT   = mat(0.42, 0.45, 0.46, 1.0, rough: 0.45)
+        let sinkMetal  = mat(0.74, 0.77, 0.79, 1.0, rough: 0.28)
+        let potMat     = mat(0.71, 0.42, 0.28, 1.0, rough: 0.88)
+        let leafDark   = mat(0.31, 0.53, 0.29, 1.0, rough: 0.85)
+        let leafLight  = mat(0.41, 0.64, 0.35, 1.0, rough: 0.85)
+        let artFrame   = mat(0.31, 0.23, 0.16, 1.0, rough: 0.78)
+        let artCanvas  = mat(0.36, 0.53, 0.61, 1.0, rough: 0.85)
+        let artSun     = mat(0.93, 0.73, 0.36, 1.0, rough: 0.70)
+        let doorMat    = mat(0.53, 0.38, 0.26, 1.0, rough: 0.75)
+        let knobMat    = mat(0.85, 0.73, 0.38, 1.0, rough: 0.25)
+        let cordMat    = mat(0.19, 0.20, 0.23, 1.0, rough: 0.80)
+        let shadeMat   = mat(0.93, 0.73, 0.42, 1.0, rough: 0.65)
+        let bulbMat    = mat(1.00, 0.97, 0.80, 1.0, rough: 0.20)
+        bulbMat.emission.contents = UIColor(red: 1.0, green: 0.94, blue: 0.72, alpha: 1.0)
+
+        // Floor (facing +Z upward) & Ceiling (facing -Z downward)
+        addWall(w: W, h: D, pos: SCNVector3(0, 0, z - 0.0005), euler: SCNVector3(0, 0, 0), m: floorMat, name: "room_floor")
+        addWall(w: W, h: D, pos: SCNVector3(0, 0, z + H), euler: SCNVector3(Float.pi, 0, 0), m: ceilMat, name: "room_ceiling")
+
+        // 4 inward-facing one-way walls (SCNPlane default normal is +Z)
+        addWall(w: W, h: H, pos: SCNVector3(0, hy, z + H * 0.5), euler: SCNVector3(Float.pi / 2, 0, 0), m: wallSage, name: "room_wall_back")
+        addWall(w: W, h: H, pos: SCNVector3(0, -hy, z + H * 0.5), euler: SCNVector3(-Float.pi / 2, 0, 0), m: wallCream, name: "room_wall_front")
+        addWall(w: D, h: H, pos: SCNVector3(-hx, 0, z + H * 0.5), euler: SCNVector3(0, Float.pi / 2, 0), m: wallSide, name: "room_wall_left")
+        addWall(w: D, h: H, pos: SCNVector3(hx, 0, z + H * 0.5), euler: SCNVector3(0, -Float.pi / 2, 0), m: wallSide, name: "room_wall_right")
+
+        // Baseboards
+        let bh: Float = 0.044
+        let bt: Float = 0.016
+        addBox(-hx + bt, hy - bt, 0.001, hx - bt, hy - 0.001, bh, trimMat, name: "bb_back")
+        addBox(-hx + bt, -hy + 0.001, 0.001, hx - bt, -hy + bt, bh, trimMat, name: "bb_front")
+        addBox(-hx + 0.001, -hy + bt, 0.001, -hx + bt, hy - bt, bh, trimMat, name: "bb_left")
+        addBox(hx - bt, -hy + bt, 0.001, hx - 0.001, hy - bt, bh, trimMat, name: "bb_right")
+
+        // Closed window on left wall (-X)
+        addWall(w: 0.68, h: 0.46, pos: SCNVector3(-hx + 0.008, 0, z + 0.63), euler: SCNVector3(0, Float.pi / 2, 0), m: winGlass, name: "window_glass")
+        addBox(-hx + 0.012, -0.36, 0.38, -hx + 0.032, 0.36, 0.40, winFrame, name: "win_bot")
+        addBox(-hx + 0.012, -0.36, 0.86, -hx + 0.032, 0.36, 0.88, winFrame, name: "win_top")
+        addBox(-hx + 0.012, -0.36, 0.40, -hx + 0.032, -0.34, 0.86, winFrame, name: "win_l")
+        addBox(-hx + 0.012, 0.34, 0.40, -hx + 0.032, 0.36, 0.86, winFrame, name: "win_r")
+
+        // Closed door on right wall (+X)
+        addBox(hx - 0.020, -0.18, 0.002, hx - 0.002, 0.18, 0.82, doorMat, name: "room_door")
+        addBox(hx - 0.040, -0.14, 0.38, hx - 0.020, -0.11, 0.42, knobMat, name: "door_knob")
+
+        // Wall art on back wall (+Y)
+        addBox(0.22, hy - 0.020, 0.54, 0.62, hy - 0.004, 0.86, artFrame, name: "art_frame")
+        addBox(0.25, hy - 0.030, 0.57, 0.59, hy - 0.020, 0.83, artCanvas, name: "art_canvas")
+        addBox(0.45, hy - 0.038, 0.69, 0.54, hy - 0.030, 0.78, artSun, name: "art_sun")
+
+        // Area rug tucked neatly off-center so the fly walks clearly near the dining spot
+        addBox(-0.62, -0.46, 0.001, 0.30, 0.34, 0.005, rugBorder, name: "rug_border")
+        addBox(-0.58, -0.42, 0.005, 0.26, 0.30, 0.009, rugFill, name: "rug_fill")
+
+        // Side dining table (placed back-left so center grid stays open for the fly)
+        let tx0: Float = -0.82, tx1: Float = -0.26, ty0: Float = -0.22, ty1: Float = 0.26, th: Float = 0.30
+        addBox(tx0, ty0, th - 0.022, tx1, ty1, th, tableWood, name: "table_top")
+        for (lx, ly) in [(tx0 + 0.02, ty0 + 0.02), (tx0 + 0.02, ty1 - 0.045), (tx1 - 0.045, ty0 + 0.02), (tx1 - 0.045, ty1 - 0.045)] {
+            addBox(lx, ly, 0.009, lx + 0.025, ly + 0.025, th - 0.022, tableDark, name: "table_leg")
+        }
+
+        // Kitchen counter along back wall (+Y)
+        addBox(-0.92, hy - 0.29, 0.002, 0.14, hy - 0.04, 0.35, counterB, name: "counter_body")
+        addBox(-0.94, hy - 0.31, 0.35, 0.16, hy - 0.03, 0.376, counterT, name: "counter_top")
+        addBox(-0.62, hy - 0.24, 0.376, -0.37, hy - 0.08, 0.396, sinkMetal, name: "counter_sink")
+        addBox(-0.82, hy - 0.14, 0.65, -0.22, hy - 0.03, 0.68, tableWood, name: "wall_shelf")
+
+        // Potted plant in back-right corner
+        let px: Float = 0.76, py: Float = 0.58
+        addBox(px - 0.064, py - 0.064, 0.002, px + 0.064, py + 0.064, 0.145, potMat, name: "plant_pot")
+        addBox(px - 0.095, py - 0.095, 0.145, px + 0.095, py + 0.095, 0.265, leafDark, name: "plant_leaf1")
+        addBox(px - 0.064, py - 0.064, 0.265, px + 0.064, py + 0.064, 0.370, leafLight, name: "plant_leaf2")
+
+        // Ceiling pendant lamp
+        addBox(-0.008, -0.008, 0.84, 0.008, 0.008, H - 0.004, cordMat, name: "lamp_cord")
+        addBox(-0.11, -0.11, 0.78, 0.11, 0.11, 0.84, shadeMat, name: "lamp_shade")
+        addBox(-0.032, -0.032, 0.74, 0.032, 0.032, 0.78, bulbMat, name: "lamp_bulb")
+
+        // Keep floor + walls visible to the fly's compound eyes (0x2 matches main + eye rig)
+        room.enumerateChildNodes { node, _ in
+            node.categoryBitMask = 0x2
+        }
+        scene.rootNode.addChildNode(room)
     }
 
     // MARK: - Posing

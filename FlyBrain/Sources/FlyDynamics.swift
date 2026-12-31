@@ -598,18 +598,18 @@ final class FlyDynamics {
 
     // -- fixed model data ---------------------------------------------------
 
-    private let parent: [Int]
-    private let bodyPos: [Vec3]
-    private let bodyQuat: [Quat]
+    let parent: [Int]
+    let bodyPos: [Vec3]
+    let bodyQuat: [Quat]
     private let bodyMass: [Double]
     private let com: [Vec3]
     private let inertia: [SMat6]
 
     let jointBody: [Int]
     let jointName: [String]
-    private let axis: [Vec3]
-    private let lo: [Double]
-    private let hi: [Double]
+    let axis: [Vec3]
+    let lo: [Double]
+    let hi: [Double]
     private let limited: [Bool]
     private let damping: [Double]
     private let armature: [Double]

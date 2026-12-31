@@ -430,18 +430,22 @@ final class WorldModel: ObservableObject {
     @Published private(set) var rightEyeImage: UIImage?
     @Published private(set) var leftEyeDrive: Double = 0
     @Published private(set) var rightEyeDrive: Double = 0
+    /// Set once the DN driver has been lifted out of the resting body pose
+    /// (see `render()`'s one-time bring-up).
+    private var dnRestInitDone = false
 
     // MARK: - Live pose tuning (the debug sheet)
     /// Stance fraction of the stride (0.35...0.75). Default matches the
     /// CPG-ish 0.58 the armadillo paper and Drosophila kinematics suggest.
     @Published var tuningDuty: Double = 0.58
-    /// Coxa sweep / leg-swing amplitude multiplier.
+    /// Coxa swing / stride amplitude multiplier.
     @Published var tuningAmpScale: Double = 1.0
     /// Femur/tibia lift multiplier.
     @Published var tuningLiftScale: Double = 1.0
     /// Gait frequency multiplier (phase advance per second).
     @Published var tuningHzScale: Double = 1.0
-    /// Wing fold offsets added to the wing joints, mirrored by side (rad).
+    /// Wing fold offsets added to the GFly fold constants (rad); the port
+    /// mirrors them the same way it mirrors the constants.
     @Published var tuningFoldYaw: Double = 0.0
     @Published var tuningFoldPitch: Double = 0.0
     @Published var tuningFoldRoll: Double = 0.0
@@ -516,9 +520,6 @@ final class WorldModel: ObservableObject {
     }
 
     private var dnAutoFlightTimer: Double = 0
-    /// Set once the DN driver has been lifted out of the resting body pose
-    /// (see `ensureDNInitFromRest()`).
-    private var dnRestInitDone = false
     private var dnPos = SIMD3<Double>(0, 0, 0)
     private var dnYaw: Double = 0
     private var prevEyeLumL: Float = 0.5
@@ -534,10 +535,27 @@ final class WorldModel: ObservableObject {
     private var dnSpeed: Double = 0
     private var dnTurnRate: Double = 0
     private var dnBaseZ: Double = 0
-    private var dnLegJoints: [(key: String, isFront: Bool, segKind: Int, coxa: Int?, femur: Int?, tibia: Int?, restCoxa: Double, restFemur: Double, restTibia: Double, coxaSign: Double, femurSign: Double, tibiaSign: Double, tripod: Double, side: Double)] = []
-    private var dnWingJoints: [(idx: Int, rest: Double, side: Double, name: String)] = []
-    private var dnHeadJoints: [(idx: Int, rest: Double, name: String)] = []
-    private var dnAbdomenJoints: [(idx: Int, rest: Double, name: String)] = []
+    private struct GFlyLegRig {
+        let id: String
+        let swingIdx: Int
+        let swingSign: Double
+        let femurIdx: Int
+        let femurLift: Double
+        let femurUp: Double
+        let tibiaIdx: Int
+        let tibiaLift: Double
+        let offset: Double
+        let left: Bool
+    }
+    private var dnWingOpen: Double = 0
+    private var dnWingPhase: Double = 0
+    private var dnFidgetSeed: Double = Double.random(in: 0..<100)
+    private var dnGFlyLegs: [GFlyLegRig] = []
+    private var dnMirrorSign: [String: Double] = [:]
+    private var dnWingFwdLeft: Double = 1.0
+    private var dnJointIndexByName: [String: Int] = [:]
+    private var dnJointTargets: [Int: Double] = [:]
+    private var dnJointIsWing: [Bool] = []
     private var dnJointsReady = false
 
 
@@ -819,7 +837,7 @@ final class WorldModel: ObservableObject {
             dnEvadeTimer = 0.0
         } else {
             dnFlying = true
-            dnTargetAlt = 0.24
+            dnTargetAlt = 0.38
             dnGroomTimer = 0.0
         }
     }
@@ -837,14 +855,20 @@ final class WorldModel: ObservableObject {
         prevEyeLumL = nowLumL
         prevEyeLumR = nowLumR
 
-        // Real visual looming detector (Giant Fiber-style escape launch)
-        if (dL < -0.055 || dR < -0.055) && dnEvadeTimer <= 0 {
-            dnEvadeTimer = 1.45
-            dnEvadeTurn = (dL < dR) ? -1.0 : 1.0
-            dnFlying = true
-            dnTargetAlt = 0.28
-            dnGroomTimer = 0.0
-            dnAtFoodTimer = 0.0
+        // Escape flight triggers ONLY from a real thrown object (`loomingStart`),
+        // never from floor moss/pebble brightness shifts as the fly turns past them.
+        // (`loomingStart` is 0 until the first throw; CFAbsoluteTimeGetCurrent()
+        // is nowhere near 0.)
+        if loomingStart > 0 {
+            let elapsed = CFAbsoluteTimeGetCurrent() - loomingStart
+            if elapsed < loomingDuration && dnEvadeTimer <= 0 {
+                dnEvadeTimer = 1.45
+                dnEvadeTurn = (dL < dR) ? -1.0 : 1.0
+                dnFlying = true
+                dnTargetAlt = 0.42
+                dnGroomTimer = 0.0
+                dnAtFoodTimer = 0.0
+            }
         }
 
         // Real neural arousal from connectome firing rate (clamped 0...1)
@@ -886,16 +910,16 @@ final class WorldModel: ObservableObject {
             while err < -.pi { err += 2 * .pi }
             let dist = (toFood.x * toFood.x + toFood.y * toFood.y).squareRoot()
             if dist < 0.14 {
-                dnAtFoodTimer += dt
-                if dnAtFoodTimer > 2.2 {
-                    dnGroomTimer = 2.6
-                    dnAtFoodTimer = 0.0
-                }
                 if dnGroomTimer > 0 {
                     dnGroomTimer -= dt
                     dnStateLabel = "grooming (ถูขา)"
                     grooming = true
                 } else {
+                    dnAtFoodTimer += dt
+                    if dnAtFoodTimer > 4.5 {
+                        dnGroomTimer = 2.0
+                        dnAtFoodTimer = 0.0
+                    }
                     dnStateLabel = "feeding (ดมอาหาร)"
                     feeding = true
                 }
@@ -915,7 +939,7 @@ final class WorldModel: ObservableObject {
             turnRate = 0.0
         } else if arousal > 0.25 {
             dnStateLabel = "exploring"
-            speed = 0.11 * arousal
+            speed = 0.13 * max(0.55, arousal)
             let eyeBias = Double(nowLumR - nowLumL)
             turnRate = max(-1.6, min(1.6, eyeBias * 1.8 + sin(dnAnimClock * 0.7) * 0.35))
             // Occasional spontaneous anterior grooming pause
@@ -924,7 +948,7 @@ final class WorldModel: ObservableObject {
             }
             // Occasional autonomous short exploratory flight hop (no manual button needed)
             dnAutoFlightTimer += dt
-            if dnAutoFlightTimer > 14.0 {
+            if dnAutoFlightTimer > 28.0 {
                 dnAutoFlightTimer = 0.0
                 dnEvadeTimer = 1.6
                 dnEvadeTurn = sin(dnAnimClock * 1.7) >= 0 ? 1.0 : -1.0
@@ -956,7 +980,7 @@ final class WorldModel: ObservableObject {
             dnFlying = false; dnTargetAlt = 0.0
         case .forceFly:
             speed = 0.30; turnRate = 0.0; grooming = false; feeding = false
-            dnFlying = true; dnTargetAlt = 0.28
+            dnFlying = true; dnTargetAlt = 0.38
         }
 
         // Smooth vertical flight / landing altitude
@@ -970,230 +994,290 @@ final class WorldModel: ObservableObject {
         dnPos.x += cos(dnYaw) * speed * dt
         dnPos.y += sin(dnYaw) * speed * dt
 
-        // Keep comfortably inside the terrarium glass dome
-        let r = (dnPos.x * dnPos.x + dnPos.y * dnPos.y).squareRoot()
-        let maxR = 0.50
-        if r > maxR {
-            dnPos.x *= maxR / r
-            dnPos.y *= maxR / r
-            dnYaw += .pi * 0.65 * dt
+        // Keep strictly inside the enclosed room v4 (2.0 x 1.6 x 1.12 m units)
+        let maxX = 0.82
+        let maxY = 0.62
+        var hitWall = false
+        if dnPos.x > maxX { dnPos.x = maxX; hitWall = true }
+        if dnPos.x < -maxX { dnPos.x = -maxX; hitWall = true }
+        if dnPos.y > maxY { dnPos.y = maxY; hitWall = true }
+        if dnPos.y < -maxY { dnPos.y = -maxY; hitWall = true }
+        if hitWall {
+            dnYaw += .pi * 0.75 * dt
         }
 
-        if speed > 0.005 && dnFlightAlt < 0.03 {
-            dnGaitPhase += dt * (5.0 + 22.0 * speed + 2.8 * abs(turnRate)) * tuningHzScale
-        }
-        applyDNTripodPose(grooming: grooming, feeding: feeding)
+        applyDNTripodPose(dt: dt, grooming: grooming, feeding: feeding)
     }
 
     private func ensureDNLegCache() {
         guard !dnJointsReady else { return }
         dnJointsReady = true
-        let tripodA: Set<String> = ["front_leg_left", "middle_leg_right", "hind_leg_left",
-                                    "T1_left", "T2_right", "T3_left"]
-        for (key, leg) in live.asset.legs {
-            let coxaJ = leg.joints["coxa_abduct"]
-            let femurJ = leg.joints["femur"]
-            let tibiaJ = leg.joints["tibia"]
-            let coxaIdx = coxaJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
-            let femurIdx = femurJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
-            let tibiaIdx = tibiaJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
-            let side: Double = (leg.side.lowercased() == "left" || key.contains("left")) ? 1.0 : -1.0
-            let segLower = leg.segment.lowercased()
-            let segKind: Int = (segLower.contains("front") || key.contains("T1") || key.contains("front")) ? 0
-                : ((segLower.contains("mid") || key.contains("T2") || key.contains("middle")) ? 1 : 2)
-            let isFront = (segKind == 0)
-            // M-tripod phase offset (Chun et al., eLife 2021): front leads middle slightly, hind lags
-            let mOffset: Double = (segKind == 0) ? 0.14 : ((segKind == 1) ? 0.0 : -0.14)
-            let phaseOffset: Double = (tripodA.contains(key) ? 0.0 : .pi) + mOffset
+        let dyn = live.dynamics
 
-            // Read real qposSign from flybody's own pool definitions (like GFly / FlyGym)
-            var coxaSign: Double = side
-            var femurSign: Double = -1.0
-            var tibiaSign: Double = 1.0
-            for (_, pool) in leg.pools {
-                let act = pool.action.lowercased()
-                if pool.joint == coxaJ?.name && (act.contains("protract") || act.contains("forward") || act.contains("swing")) {
-                    coxaSign = Double(pool.qposSign == 0 ? 1 : pool.qposSign)
-                } else if pool.joint == femurJ?.name && (act.contains("lift") || act.contains("flex")) {
-                    femurSign = Double(pool.qposSign == 0 ? -1 : pool.qposSign)
-                } else if pool.joint == tibiaJ?.name && (act.contains("flex") || act.contains("bend")) {
-                    tibiaSign = Double(pool.qposSign == 0 ? 1 : pool.qposSign)
-                }
+        // Index joints by name and flag wing/haltere joints (which snap without easing).
+        dnJointIndexByName.removeAll(keepingCapacity: true)
+        dnJointIsWing = Array(repeating: false, count: dyn.nj)
+        for i in 0..<dyn.nj {
+            let name = dyn.jointName[i]
+            dnJointIndexByName[name] = i
+            dnJointIsWing[i] = name.hasPrefix("wing_") || name.hasPrefix("haltere")
+        }
+
+        // Rest-pose FK in the fly's own frame (x forward, y left, z up) — matches flyRig.ts.
+        var restPos = Array(repeating: Vec3.zero, count: dyn.nBody)
+        var restRot = Array(repeating: Mat3.identity, count: dyn.nBody)
+        for b in 0..<dyn.nBody {
+            let localR = quatToMat(dyn.bodyQuat[b])
+            let p = dyn.parent[b]
+            if p >= 0 && p < dyn.nBody {
+                restPos[b] = restPos[p] + restRot[p] * dyn.bodyPos[b]
+                restRot[b] = restRot[p] * localR
+            } else {
+                restPos[b] = Vec3.zero
+                restRot[b] = Mat3.identity
             }
-            dnLegJoints.append((
-                key: key,
-                isFront: isFront,
-                segKind: segKind,
-                coxa: coxaIdx, femur: femurIdx, tibia: tibiaIdx,
-                restCoxa: coxaJ?.rest ?? 0.0,
-                restFemur: femurJ?.rest ?? 0.0,
-                restTibia: tibiaJ?.rest ?? 0.0,
-                coxaSign: coxaSign, femurSign: femurSign, tibiaSign: tibiaSign,
-                tripod: phaseOffset,
-                side: side
+        }
+        var restAxis = Array(repeating: Vec3(0, 0, 1), count: dyn.nj)
+        for j in 0..<dyn.nj {
+            let b = dyn.jointBody[j]
+            if b >= 0 && b < dyn.nBody {
+                let a = restRot[b] * dyn.axis[j]
+                let len = a.length
+                restAxis[j] = len > 1e-12 ? (a / len) : Vec3(0, 0, 1)
+            }
+        }
+
+        var bodyPosByName: [String: Vec3] = [:]
+        for b in 0..<min(dyn.nBody, dyn.asset.bodies.count) {
+            bodyPosByName[dyn.asset.bodies[b].name] = restPos[b]
+        }
+
+        @inline(__always) func gflySign(_ v: Double) -> Double { v < 0 ? -1.0 : 1.0 }
+
+        // Exact GFly flyPose.ts cross-product axis derivation for all 6 legs.
+        let legSpecs: [(id: String, left: Bool, offset: Double)] = [
+            ("T1_left", true, 0), ("T2_left", true, .pi), ("T3_left", true, 0),
+            ("T1_right", false, .pi), ("T2_right", false, 0), ("T3_right", false, .pi),
+        ]
+        dnGFlyLegs.removeAll(keepingCapacity: true)
+        for spec in legSpecs {
+            let id = spec.id
+            guard
+                let coxaPos = bodyPosByName["coxa_\(id)"],
+                let femurPos = bodyPosByName["femur_\(id)"],
+                let tibiaPos = bodyPosByName["tibia_\(id)"],
+                let tarsusPos = bodyPosByName["tarsus_\(id)"],
+                let fj = dnJointIndexByName["femur_\(id)"],
+                let tj = dnJointIndexByName["tibia_\(id)"]
+            else { continue }
+            let clawPos = bodyPosByName["claw_\(id)"]
+                ?? bodyPosByName["tarsal_claw_\(id)"]
+                ?? bodyPosByName["tarsus4_\(id)"]
+                ?? tarsusPos
+
+            // Of the coxa's hinges, the one closest to vertical swings the leg fore and aft.
+            let coxaJoints = (0..<dyn.nj).filter {
+                let b = dyn.jointBody[$0]
+                return b >= 0 && b < dyn.asset.bodies.count && dyn.asset.bodies[b].name == "coxa_\(id)"
+            }
+            guard let swingIdx = coxaJoints.max(by: { abs(restAxis[$0].z) < abs(restAxis[$1].z) }) else {
+                continue
+            }
+            let wSwing = cross(restAxis[swingIdx], tibiaPos - coxaPos)
+            let swingSign = gflySign(wSwing.x)
+
+            let wFemur = cross(restAxis[fj], tarsusPos - femurPos)
+            let femurUp = gflySign(wFemur.z)
+            let femurLift = gflySign(dot(wFemur, Vec3(-tarsusPos.x, -tarsusPos.y, -tarsusPos.z)))
+
+            let wTibia = cross(restAxis[tj], clawPos - tibiaPos)
+            let tibiaLift = gflySign(dot(wTibia, coxaPos - clawPos))
+
+            dnGFlyLegs.append(GFlyLegRig(
+                id: id,
+                swingIdx: swingIdx,
+                swingSign: swingSign,
+                femurIdx: fj,
+                femurLift: femurLift,
+                femurUp: femurUp,
+                tibiaIdx: tj,
+                tibiaLift: tibiaLift,
+                offset: spec.offset,
+                left: spec.left
             ))
         }
-        // Dynamically cache wing, head, and abdomen hinges by name
-        let dyn = live.dynamics
-        for (i, name) in dyn.jointName.enumerated() where i < dyn.q.count {
-            let lower = name.lowercased()
-            let rest = dyn.q[i]
-            if lower.contains("wing") {
-                let side: Double = lower.contains("left") ? 1.0 : (lower.contains("right") ? -1.0 : 1.0)
-                dnWingJoints.append((idx: i, rest: rest, side: side, name: lower))
-            } else if lower.contains("head") {
-                dnHeadJoints.append((idx: i, rest: rest, name: lower))
-            } else if lower.contains("abdomen") {
-                dnAbdomenJoints.append((idx: i, rest: rest, name: lower))
+
+        // Exact GFly mirror rule across the body's midplane (y -> -y).
+        dnMirrorSign.removeAll(keepingCapacity: true)
+        for j in 0..<dyn.nj {
+            let name = dyn.jointName[j]
+            guard name.hasSuffix("_left") else { continue }
+            let rName = String(name.dropLast(5)) + "_right"
+            guard let rIdx = dnJointIndexByName[rName] else { continue }
+            let lA = restAxis[j]
+            let rA = restAxis[rIdx]
+            let d = lA.x * rA.x - lA.y * rA.y + lA.z * rA.z
+            dnMirrorSign[rName] = -gflySign(d)
+        }
+
+        if let yawL = dnJointIndexByName["wing_yaw_left"] {
+            dnWingFwdLeft = -1.0 * gflySign(restAxis[yawL].z)
+        }
+    }
+
+    private func setPairTarget(_ leftName: String, _ value: Double) {
+        if let li = dnJointIndexByName[leftName] {
+            dnJointTargets[li] = value
+        }
+        if leftName.hasSuffix("_left") {
+            let rn = String(leftName.dropLast(5)) + "_right"
+            if let ri = dnJointIndexByName[rn] {
+                dnJointTargets[ri] = value * (dnMirrorSign[rn] ?? 1.0)
             }
         }
     }
 
-    /// Multi-behavior kinematic pose:
-    /// - Differential tripod gait (left/right stride scales with `dnTurnRate`!)
-    /// - CoM bobbing at mid-stance + slight roll banking during turns & flight
-    /// - Flight pose: legs tucked cleanly + rapid wingbeats
-    /// - Anterior grooming: middle/hind legs planted, both front legs lifted & rubbed
-    /// - Standing fidget & feeding: subtle breathing & head bob so fly never freezes
-    private func applyDNTripodPose(grooming: Bool, feeding: Bool) {
+    /// Exact port of GFly's procedural `flyPose.ts` choreography:
+    /// - Cross-product joint directions read directly off the rig's rest axes
+    /// - Piecewise stance/swing tripod gait (`duty = 0.58`) with differential turn
+    /// - Wing unfold (`open` lerp) + figure-8 stroke + turn bank + halteres
+    /// - Flight leg tuck, standing fidget, and anterior foreleg grooming
+    /// - Wings/halteres snap; every other joint eases (`min(1, dt * 22)`)
+    private func applyDNTripodPose(dt: Double, grooming: Bool, feeding: Bool) {
         let dyn = live.dynamics
-        let airborne = dnFlightAlt > 0.025
+        let clampedDt = min(0.1, max(0.0, dt))
+        let flying = dnFlying || dnFlightAlt > 0.025
         let airBlend = min(1.0, dnFlightAlt / 0.14)
 
-        // Subtle CoM vertical bobbing (mid-stance peak) or breathing when idle
-        let bobZ: Double = airborne
+        // GFly wing constants (found by measuring flybody's rig). The pose
+        // sheet nudges the folds additively and scales the stroke and rate.
+        let foldYaw = 1.2 + tuningFoldYaw, foldPitch = -0.52 + tuningFoldPitch, foldRoll = 0.7 + tuningFoldRoll
+        let strokeMean = -0.1, strokeAmp = 1.0 * tuningStrokeAmp
+        let pitchMean = -0.07, pitchAmp = 0.7, rollMean = -0.2
+        let wingHz = 16.0 * tuningWingHz
+        let swingFlip: Double = tuningFlipSwing ? -1.0 : 1.0
+        let femurFlip: Double = tuningFlipFemur ? -1.0 : 1.0
+        let tibiaFlip: Double = tuningFlipTibia ? -1.0 : 1.0
+
+        dnWingOpen += ((flying ? 1.0 : 0.0) - dnWingOpen) * min(1.0, clampedDt * 12.0)
+        if dnWingOpen > 0.001 {
+            dnWingPhase += clampedDt * wingHz * 2.0 * .pi
+        }
+
+        // Upright root pose (CoM bob + gentle flight bank/pitch).
+        let speedNorm = min(1.0, max(0.0, dnSpeed / 0.24))
+        let turnNorm = max(-1.0, min(1.0, dnTurnRate / 2.2))
+        let bobZ: Double = flying
             ? sin(dnAnimClock * 9.0) * 0.012
-            : (dnSpeed > 0.005
-                ? abs(sin(dnGaitPhase)) * 0.006 * min(1.0, dnSpeed / 0.18)
+            : (speedNorm > 0.02
+                ? abs(sin(dnGaitPhase)) * 0.006 * speedNorm
                 : sin(dnAnimClock * 3.2) * 0.002)
         dyn.rootPos = Vec3(dnPos.x, dnPos.y, dnBaseZ + dnFlightAlt + bobZ)
 
-        // Gentle upright-safe bank & pitch (returns strictly to 0 when grounded)
-        let bankRoll = airborne
-            ? max(-0.16, min(0.16, -dnTurnRate * 0.08 * airBlend))
-            : 0.0
-        let pitchAngle = airborne
+        let bankRoll = flying ? max(-0.16, min(0.16, -dnTurnRate * 0.08 * airBlend)) : 0.0
+        let pitchAngle = flying
             ? (0.14 * airBlend)
             : (feeding ? -0.06 : (grooming ? 0.05 : 0.0))
-
         let qYaw = Quat(cos(dnYaw * 0.5), 0, 0, sin(dnYaw * 0.5))
         let qPitch = Quat(cos(pitchAngle * 0.5), 0, sin(pitchAngle * 0.5), 0)
         let qRoll = Quat(cos(bankRoll * 0.5), sin(bankRoll * 0.5), 0, 0)
-        // Reuse FlyDynamics.quatMul (SIMD4 stored as w, x, y, z)
         dyn.rootQuat = quatMul(qYaw, quatMul(qPitch, qRoll))
 
-        // Differential left/right stride gains driven by `dnTurnRate`
-        let baseStride = min(1.0, dnSpeed / 0.16)
-        let turnNorm = max(-1.0, min(1.0, dnTurnRate / 2.2))
-        // Turning left (+turnNorm): left legs shorten/pivot, right legs lengthen!
-        let leftGain = max(-0.55, min(1.35, 1.0 - 0.85 * turnNorm))
-        let rightGain = max(-0.55, min(1.35, 1.0 + 0.85 * turnNorm))
+        dnJointTargets.removeAll(keepingCapacity: true)
 
-        let groomPhase = dnAnimClock * 15.0
-        for leg in dnLegJoints {
-            if airborne {
-                // Flight posture: tuck all 6 legs smoothly under the thorax
-                let tuckFemur = 0.52 * airBlend
-                let tuckTibia = 0.65 * airBlend
-                if let ci = leg.coxa, ci < dyn.q.count { dyn.q[ci] = leg.restCoxa }
-                if let fi = leg.femur, fi < dyn.q.count { dyn.q[fi] = leg.restFemur - tuckFemur }
-                if let ti = leg.tibia, ti < dyn.q.count { dyn.q[ti] = leg.restTibia + tuckTibia }
-            } else if grooming && leg.isFront {
-                // Anterior grooming (DNg11/DNg12): raise both front legs & rub alternately
-                let rub = sin(groomPhase + (leg.side > 0 ? 0.0 : .pi))
-                let headSweep = sin(dnAnimClock * 4.5) * 0.16
-                if let ci = leg.coxa, ci < dyn.q.count {
-                    dyn.q[ci] = leg.restCoxa - leg.side * (0.42 + 0.10 * rub)
-                }
-                if let fi = leg.femur, fi < dyn.q.count {
-                    dyn.q[fi] = leg.restFemur - (0.68 + 0.22 * rub + headSweep)
-                }
-                if let ti = leg.tibia, ti < dyn.q.count {
-                    dyn.q[ti] = leg.restTibia + (0.48 - 0.26 * rub)
-                }
-            } else if dnSpeed > 0.005 {
-                // NeuroMechFly v2 CPG tripod gait, live-tuned: the stride is
-                // duty-shaped (swing is `1 - tuningDuty` of the cycle,
-                // peaked mid-swing) instead of a raw cosine, and every drive
-                // is scaled/flippable from the debug sheet.
-                let sideGain = (leg.side > 0) ? leftGain : rightGain
-                let segAmp: Double = (leg.segKind == 0) ? 1.15 : ((leg.segKind == 1) ? 0.95 : 1.05)
-                let phi = dnGaitPhase + leg.tripod
-                let twoPi = 2 * Double.pi
-                var u = phi.truncatingRemainder(dividingBy: twoPi)
-                if u < 0 { u += twoPi }
-                let swingFrac = max(0.08, min(0.92, 1.0 - tuningDuty))
-                let swingSign: Double = tuningFlipSwing ? -1.0 : 1.0
-                let femurSign: Double = tuningFlipFemur ? -1.0 : 1.0
-                let tibiaSign: Double = tuningFlipTibia ? -1.0 : 1.0
+        // ---- wings and halteres --------------------------------------------
+        let o = dnWingOpen
+        let p = dnWingPhase
+        let stroke = sin(p), rot = cos(p)
+        let f = dnWingFwdLeft * (tuningFlipWingFwd ? -1.0 : 1.0)
+        setPairTarget("wing_yaw_left", (-f * foldYaw) * (1.0 - o) + f * (strokeMean + strokeAmp * stroke) * o)
+        setPairTarget("wing_pitch_left", foldPitch * (1.0 - o) + (pitchMean + pitchAmp * rot) * o)
+        setPairTarget("wing_roll_left", foldRoll * (1.0 - o) + (rollMean + 0.2 * sin(2.0 * p)) * o)
+        if o > 0.001 && turnNorm != 0 {
+            let outsideName = turnNorm > 0 ? "wing_yaw_right" : "wing_yaw_left"
+            if let oi = dnJointIndexByName[outsideName], let cur = dnJointTargets[oi] {
+                dnJointTargets[oi] = cur * (1.0 + 0.15 * abs(turnNorm))
+            }
+        }
+        if o > 0.001 {
+            setPairTarget("haltere_left", 0.18 * sin(p + .pi))
+        }
+
+        // ---- legs -----------------------------------------------------------
+        if flying {
+            for L in dnGFlyLegs {
+                let fwd: Double = L.id.hasPrefix("T1") ? 0.45 : (L.id.hasPrefix("T3") ? -0.4 : 0.0)
+                dnJointTargets[L.swingIdx] = swingFlip * L.swingSign * fwd * o
+                dnJointTargets[L.femurIdx] = femurFlip * L.femurLift * 1.0 * o
+                dnJointTargets[L.tibiaIdx] = tibiaFlip * L.tibiaLift * 0.9 * o
+            }
+        } else if speedNorm > 0.02 {
+            let s = speedNorm
+            let hz = (1.5 + 7.0 * s) * tuningHzScale
+            dnGaitPhase += clampedDt * hz * 2.0 * .pi
+            let amp = (0.22 + 0.22 * s) * tuningAmpScale
+            let lift = (0.35 + 0.25 * s) * tuningLiftScale
+            let duty = max(0.2, min(0.9, tuningDuty))
+            for L in dnGFlyLegs {
+                let inside = (L.left && turnNorm > 0) || (!L.left && turnNorm < 0)
+                let a = amp * (inside ? (1.0 - 0.6 * abs(turnNorm)) : (1.0 + 0.15 * abs(turnNorm)))
+                var ph = (dnGaitPhase + L.offset).truncatingRemainder(dividingBy: 2.0 * .pi)
+                if ph < 0 { ph += 2.0 * .pi }
+                let u = ph / (2.0 * .pi)
                 let swing: Double
-                let sweepRaw: Double
-                if u < swingFrac * twoPi {
-                    let p = u / (swingFrac * twoPi)               // 0...1 through swing
-                    swing = pow(sin(.pi * p), 0.75)
-                    sweepRaw = (p - 0.5) * 2.0                     // -1 → +1 through swing
+                let up: Double
+                if u < duty {
+                    let k = u / duty
+                    swing = a * (1.0 - 2.0 * k)
+                    up = 0.0
                 } else {
-                    let p = (u - swingFrac * twoPi) / ((1.0 - swingFrac) * twoPi)
-                    swing = 0.0                                    // foot planted
-                    sweepRaw = (0.5 - p) * 2.0                     // +1 → -1 through stance
+                    let k = (u - duty) / (1.0 - duty)
+                    swing = a * (2.0 * k - 1.0)
+                    up = sin(k * .pi) * lift
                 }
-                let sweep = swingSign * sweepRaw * 0.34 * baseStride * sideGain * segAmp * tuningAmpScale
-                let liftGain = max(0.4, abs(sideGain)) * baseStride * segAmp * tuningLiftScale
-                let liftFemur = swing * 0.36 * liftGain
-                let bendTibia = swing * 0.42 * liftGain
-                if let ci = leg.coxa, ci < dyn.q.count { dyn.q[ci] = leg.restCoxa + leg.coxaSign * sweep }
-                if let fi = leg.femur, fi < dyn.q.count { dyn.q[fi] = leg.restFemur + femurSign * leg.femurSign * liftFemur }
-                if let ti = leg.tibia, ti < dyn.q.count { dyn.q[ti] = leg.restTibia + tibiaSign * leg.tibiaSign * bendTibia }
-            } else {
-                // Subtle standing fidget (never completely frozen)
-                let fidget = sin(dnAnimClock * 2.4 + leg.tripod) * 0.025
-                if let ci = leg.coxa, ci < dyn.q.count { dyn.q[ci] = leg.restCoxa + fidget * leg.side }
-                if let fi = leg.femur, fi < dyn.q.count { dyn.q[fi] = leg.restFemur + fidget * 0.5 }
-                if let ti = leg.tibia, ti < dyn.q.count { dyn.q[ti] = leg.restTibia - fidget * 0.5 }
+                dnJointTargets[L.swingIdx] = swingFlip * L.swingSign * swing
+                dnJointTargets[L.femurIdx] = femurFlip * L.femurUp * up * 0.6
+                dnJointTargets[L.tibiaIdx] = tibiaFlip * L.tibiaLift * up * 0.8
+            }
+            setPairTarget("antenna_left", 0.15 * s)
+            if let ai = dnJointIndexByName["abdomen"] {
+                dnJointTargets[ai] = 0.04 * sin(dnGaitPhase * 2.0)
+            }
+        } else {
+            // Standing fidget + feeding/grooming micro-motion.
+            let t = dnAnimClock + dnFidgetSeed
+            setPairTarget("antenna_abduct_left", 0.12 * sin(t * 1.3) + 0.06 * sin(t * 4.7))
+            if let ri = dnJointIndexByName["antenna_abduct_right"] {
+                dnJointTargets[ri] = 0.12 * sin(t * 1.1 + 2.0) * (dnMirrorSign["antenna_abduct_right"] ?? 1.0)
+            }
+            if let hi = dnJointIndexByName["head_twist"] {
+                dnJointTargets[hi] = 0.12 * sin(t * 0.7)
+            }
+            if let hi = dnJointIndexByName["head_abduct"] {
+                dnJointTargets[hi] = (feeding ? -0.16 : 0.0) + 0.05 * sin(t * 0.9 + 1.0)
+            }
+            for i in 1...4 {
+                let name = (i == 1) ? "abdomen" : "abdomen_\(i)"
+                if let ai = dnJointIndexByName[name] {
+                    dnJointTargets[ai] = 0.03 * sin(t * 6.5 + Double(i) * 0.3)
+                }
+            }
+            if grooming, let L = dnGFlyLegs.first {
+                let up = 0.65 + 0.35 * abs(sin(dnAnimClock * 4.2))
+                dnJointTargets[L.swingIdx] = swingFlip * L.swingSign * 0.5 * up
+                dnJointTargets[L.femurIdx] = femurFlip * L.femurUp * (0.7 * up + 0.12 * sin(t * 40.0) * up)
+                dnJointTargets[L.tibiaIdx] = tibiaFlip * L.tibiaLift * 1.1 * up
             }
         }
 
-        // Wingbeats during flight (or subtle resting posture when walking).
-        // Fold offsets are mirrored by side (folding is symmetric); the
-        // stroke frequency and amplitude are live-tunable from the sheet.
-        let wingPhase = dnAnimClock * 42.0 * tuningWingHz // aliased visual buzz at display rate
-        let fwdSign: Double = tuningFlipWingFwd ? -1.0 : 1.0
-        for w in dnWingJoints {
-            var q = w.rest
-            // Fold signs. MuJoCo keeps every hinge axis in the shared global
-            // frame, so: yaw (sweep back) and roll (fold down) fold both
-            // wings the same world-space way only with a side-mirrored sign;
-            // pitch rotates about the lateral axis, where a uniform offset
-            // changes both wings' angle of attack together (the report lists
-            // wing_pitch_left, axis +y — the right wing shares the frame).
-            // If a joint turns out inverted on device, flipWingFwd or a
-            // negative slider value is the fix.
-            if w.name.contains("yaw") { q += tuningFoldYaw * w.side }
-            if w.name.contains("roll") { q += tuningFoldRoll * w.side }
-            if w.name.contains("pitch") || w.name.contains("rot") { q += tuningFoldPitch }
-            if airborne {
-                if w.name.contains("pitch") || w.name.contains("rot") {
-                    q += sin(wingPhase + .pi * 0.5) * 0.45 * tuningStrokeAmp * airBlend
-                } else {
-                    q += sin(wingPhase) * 0.85 * tuningStrokeAmp * airBlend * w.side * fwdSign
-                }
-            } else {
-                q += sin(dnAnimClock * 1.8) * 0.02 * w.side
-            }
-            dyn.q[w.idx] = q
-        }
-
-        // Head bobbing during grooming / feeding / fidget
-        // Head stabilization opposing body pitch/bob (NeuroMechFly v2 mechanosensory feedback)
-        let headNod = grooming ? sin(dnAnimClock * 7.5) * 0.14 : (feeding ? -0.18 + sin(dnAnimClock * 6.0) * 0.06 : -pitchAngle * 0.85 + sin(dnAnimClock * 1.9) * 0.025)
-        for h in dnHeadJoints {
-            dyn.q[h.idx] = h.rest + headNod
-        }
-
-        // Gentle abdomen breathing / flight counter-pitch
-        let abd = airborne ? -0.14 : sin(dnAnimClock * 3.1) * 0.04
-        for a in dnAbdomenJoints {
-            dyn.q[a.idx] = a.rest + abd
+        // Wings/halteres snap to target; every other joint eases (`min(1, dt * 22)`).
+        let ease = min(1.0, clampedDt * 22.0)
+        for i in 0..<min(dyn.nj, dyn.q.count) {
+            let want = dnJointTargets[i] ?? 0.0
+            let next = dnJointIsWing[i] ? want : (dyn.q[i] + (want - dyn.q[i]) * ease)
+            let lo = i < dyn.lo.count ? dyn.lo[i] : -Double.pi
+            let hi = i < dyn.hi.count ? dyn.hi[i] : Double.pi
+            dyn.q[i] = max(lo, min(hi, next))
         }
 
         dyn.kinematics()
@@ -1274,35 +1358,30 @@ final class WorldModel: ObservableObject {
         cord?.odorDrive = odorDrive
     }
 
-    /// One-time bring-up, run before the first frame is posed:
-    /// hides the fly's own mesh from its eye cameras (world = 0x1, fly = 0x2,
-    /// main camera = 0x3, eye cameras = 0x1) and lifts the DN driver —
-    /// position, base height, Z-up yaw — out of the resting body pose, so
-    /// booting straight into DN mode starts where the animal was stood up
-    /// instead of at the origin. Re-syncing after switching back from 100%
-    /// is `toggleControlMode()`'s job; doing it every frame would accumulate
-    /// `dnBaseZ`/`dnYaw` drift through `applyDNTripodPose()`.
-    private func ensureDNInitFromRest() {
-        guard !dnRestInitDone else { return }
-        dnRestInitDone = true
-        for n in world.nodes {
-            n.categoryBitMask = 0x2
-        }
-        rig.main.camera?.categoryBitMask = 0x3
-        rig.left.camera?.categoryBitMask = 0x1
-        rig.right.camera?.categoryBitMask = 0x1
-        dnPos = SIMD3<Double>(live.dynamics.rootPos.x, live.dynamics.rootPos.y,
-                              live.dynamics.rootPos.z)
-        dnBaseZ = live.dynamics.rootPos.z
-        let initQ = live.dynamics.rootQuat
-        // FlyDynamics stores Quat as SIMD4(w, x, y, z) -> (.x, .y, .z, .w)
-        dnYaw = atan2(2.0 * (initQ.x * initQ.w + initQ.y * initQ.z),
-                      1.0 - 2.0 * (initQ.z * initQ.z + initQ.w * initQ.w))
-        ensureDNLegCache()
-    }
-
     func render() {
-        ensureDNInitFromRest()
+        // One-time bring-up: hide the fly's own mesh from its eye cameras
+        // (world = 0x1, fly = 0x2, main camera = 0x3, eye cameras = 0x1) and
+        // lift the DN driver — position, base height, Z-up yaw — out of the
+        // resting body pose, so booting straight into DN mode starts where the
+        // animal was stood up instead of at the origin. Re-syncing after
+        // switching back from 100% is `toggleControlMode()`'s job.
+        if !dnRestInitDone {
+            dnRestInitDone = true
+            for n in world.nodes {
+                n.categoryBitMask = 0x2
+            }
+            rig.main.camera?.categoryBitMask = 0x3
+            rig.left.camera?.categoryBitMask = 0x1
+            rig.right.camera?.categoryBitMask = 0x1
+            dnPos = SIMD3<Double>(live.dynamics.rootPos.x, live.dynamics.rootPos.y, live.dynamics.rootPos.z)
+            dnBaseZ = live.dynamics.rootPos.z
+            let initQ = live.dynamics.rootQuat
+            // FlyDynamics stores Quat as SIMD4(w, x, y, z) -> (.x, .y, .z, .w)
+            dnYaw = atan2(2.0 * (initQ.x * initQ.w + initQ.y * initQ.z),
+                          1.0 - 2.0 * (initQ.z * initQ.z + initQ.w * initQ.w))
+            ensureDNLegCache()
+        }
+
         if controlMode == .fullPhysics {
             if let animal = world.scene.rootNode.childNode(withName: "animal", recursively: false) {
                 animal.position = SCNVector3(0, 0, 0)
@@ -1843,9 +1922,9 @@ struct PoseDebugSheet: View {
             sliderRow("gait Hz ×", $model.tuningHzScale, 0.5...2.0)
 
             sectionLabel("WINGS")
-            sliderRow("fold yaw (rad)", $model.tuningFoldYaw, -1.2...1.2)
-            sliderRow("fold pitch (rad)", $model.tuningFoldPitch, -1.2...1.2)
-            sliderRow("fold roll (rad)", $model.tuningFoldRoll, -1.2...1.2)
+            sliderRow("fold yaw Δ (rad)", $model.tuningFoldYaw, -1.2...1.2)
+            sliderRow("fold pitch Δ (rad)", $model.tuningFoldPitch, -1.2...1.2)
+            sliderRow("fold roll Δ (rad)", $model.tuningFoldRoll, -1.2...1.2)
             sliderRow("stroke ×", $model.tuningStrokeAmp, 0.2...2.0)
             sliderRow("wing Hz ×", $model.tuningWingHz, 0.2...2.0)
 
@@ -1967,7 +2046,7 @@ struct FlyEyeWorldCard: View {
                         .font(.system(size: 7.5, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.65))
                 }
-                DriveMeter(value: Float(drive), maximum: 1.0)
+                DriveMeter(value: drive, maximum: 1.0)
                     .frame(height: 3.5)
                 Text("photoreceptor drive")
                     .font(.system(size: 7))
