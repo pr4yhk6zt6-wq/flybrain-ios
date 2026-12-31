@@ -419,6 +419,12 @@ final class WorldModel: ObservableObject {
     private var prevEyeLumR: Float = 0.5
     private var dnEvadeTimer: Double = 0
     private var dnEvadeTurn: Double = 0
+    private var dnGaitPhase: Double = 0
+    private var dnSpeed: Double = 0
+    private var dnTurnRate: Double = 0
+    private var dnBaseZ: Double = 0
+    private var dnLegJoints: [(key: String, coxa: Int?, femur: Int?, tibia: Int?, restCoxa: Double, restFemur: Double, restTibia: Double, tripod: Double, side: Double)] = []
+    private var dnJointsReady = false
 
 
     /// The body's rotation as the halteres report it, degrees per second, body
@@ -663,11 +669,12 @@ final class WorldModel: ObservableObject {
 
     func toggleControlMode() {
         if controlMode == .fullPhysics {
-            let c = world.centre()
-            dnPos = SIMD3<Double>(Double(c.x), Double(c.y), Double(c.z))
+            dnPos = SIMD3<Double>(live.dynamics.rootPos.x, live.dynamics.rootPos.y, live.dynamics.rootPos.z)
+            dnBaseZ = live.dynamics.rootPos.z
             let q = live.dynamics.rootQuat
             dnYaw = atan2(2 * (q.x * q.w + q.y * q.z), 1 - 2 * (q.z * q.z + q.w * q.w))
             dnEvadeTimer = 0
+            ensureDNLegCache()
             controlMode = .dnOctopus
             worldActionLine = "DN mode — high-level brain intent (60 FPS)"
         } else {
@@ -734,6 +741,8 @@ final class WorldModel: ObservableObject {
             turnRate = 0.0
         }
 
+        dnSpeed = speed
+        dnTurnRate = turnRate
         dnYaw += turnRate * dt
         dnPos.x += cos(dnYaw) * speed * dt
         dnPos.y += sin(dnYaw) * speed * dt
@@ -746,6 +755,67 @@ final class WorldModel: ObservableObject {
             dnPos.y *= maxR / r
             dnYaw += .pi * 0.45 * dt
         }
+
+        // Advance alternating Drosophila tripod gait phase proportionally to real speed
+        if speed > 0.005 {
+            dnGaitPhase += dt * (4.5 + 22.0 * speed)
+        }
+        applyDNTripodPose()
+    }
+
+    private func ensureDNLegCache() {
+        guard !dnJointsReady else { return }
+        dnJointsReady = true
+        let tripodA: Set<String> = ["front_leg_left", "middle_leg_right", "hind_leg_left",
+                                    "T1_left", "T2_right", "T3_left"]
+        for (key, leg) in live.asset.legs {
+            let coxaJ = leg.joints["coxa_abduct"]
+            let femurJ = leg.joints["femur"]
+            let tibiaJ = leg.joints["tibia"]
+            let coxaIdx = coxaJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
+            let femurIdx = femurJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
+            let tibiaIdx = tibiaJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
+            let side: Double = key.contains("left") ? 1.0 : -1.0
+            let phaseOffset: Double = tripodA.contains(key) ? 0.0 : .pi
+            dnLegJoints.append((
+                key: key,
+                coxa: coxaIdx, femur: femurIdx, tibia: tibiaIdx,
+                restCoxa: coxaJ?.rest ?? 0.0,
+                restFemur: femurJ?.rest ?? 0.0,
+                restTibia: tibiaJ?.rest ?? 0.0,
+                tripod: phaseOffset,
+                side: side
+            ))
+        }
+    }
+
+    /// Peripheral "octopus arm" kinematic stepping: moves each of the 6 legs in a
+    /// real alternating tripod gait (Tripod A vs Tripod B, 180° out of phase)
+    /// driven strictly by the current brain-commanded `dnSpeed`.
+    private func applyDNTripodPose() {
+        let dyn = live.dynamics
+        dyn.rootPos = Vec3(dnPos.x, dnPos.y, dnBaseZ)
+        dyn.rootQuat = Quat(cos(dnYaw * 0.5), 0, 0, sin(dnYaw * 0.5))
+
+        let strideScale = min(1.0, dnSpeed / 0.16)
+        for leg in dnLegJoints {
+            let phi = dnGaitPhase + leg.tripod
+            let swing = max(0.0, cos(phi))          // >0 during lifted swing phase
+            let sweep = sin(phi) * 0.24 * strideScale * leg.side
+            let liftFemur = swing * 0.26 * strideScale
+            let bendTibia = swing * 0.30 * strideScale
+
+            if let ci = leg.coxa, ci < dyn.q.count {
+                dyn.q[ci] = leg.restCoxa + sweep
+            }
+            if let fi = leg.femur, fi < dyn.q.count {
+                dyn.q[fi] = leg.restFemur - liftFemur
+            }
+            if let ti = leg.tibia, ti < dyn.q.count {
+                dyn.q[ti] = leg.restTibia + bendTibia
+            }
+        }
+        dyn.kinematics()
     }
 
     @objc private func tick(_ l: CADisplayLink) {
@@ -842,23 +912,22 @@ final class WorldModel: ObservableObject {
                     floorZ: Double(world.floor),
                     targetZ: Double(c.z))
         } else {
-            let base = world.centre()
             if let animal = world.scene.rootNode.childNode(withName: "animal", recursively: false) {
-                let dx = Float(dnPos.x - Double(base.x))
-                let dy = Float(dnPos.y - Double(base.y))
-                animal.position = SCNVector3(dx, dy, 0)
-                let half = Float(dnYaw * 0.5)
-                animal.orientation = SCNVector4(0, 0, sinf(half), cosf(half))
+                animal.position = SCNVector3(0, 0, 0)
+                animal.orientation = SCNVector4(0, 0, 0, 1)
             }
-            rig.root.position = SCNVector3(Float(dnPos.x), Float(dnPos.y), base.z)
-            let rot = quatToMat(Quat(cos(dnYaw * 0.5), 0, 0, sin(dnYaw * 0.5)))
-            rig.updateEyeCameras(bodyRot: rot)
+            world.apply(live: live)
+            let c = world.centre()
+            if c.x.isFinite && c.y.isFinite && c.z.isFinite {
+                rig.root.position = c
+            }
+            rig.updateEyeCameras(bodyRot: quatToMat(live.dynamics.rootQuat))
             rig.set(azimuth: azimuth,
                     elevation: elevation,
                     distance: distance / max(0.01, liveZoom),
                     min: limits.min, max: limits.max,
                     floorZ: Double(world.floor),
-                    targetZ: Double(base.z))
+                    targetZ: Double(c.z))
         }
     }
 
@@ -879,8 +948,8 @@ final class WorldModel: ObservableObject {
 /// `right eye` panes and writes it into two tiny `.r8Unorm` luminance textures
 /// so the brain's `sampleRetina` kernel genuinely sees the simulated world.
 final class WorldEyeCapture {
-    let width = 64
-    let height = 48
+    let width = 48
+    let height = 32
     private let renderer: SCNRenderer
     private let leftTex: MTLTexture?
     private let rightTex: MTLTexture?
@@ -890,7 +959,8 @@ final class WorldEyeCapture {
     private(set) var rightLuminance: Float = 0
     private(set) var framesCaptured: Int = 0
     private var lastCaptureTime: CFTimeInterval = 0
-    private let minInterval: CFTimeInterval = 1.0 / 12.0   // ~12 Hz, gentle on A13
+    private let minInterval: CFTimeInterval = 1.0 / 5.0    // ~5 Hz staggered (1 eye/tick)
+    private var captureLeftNext = true
 
     init(device: MTLDevice, scene: SCNScene) {
         self.renderer = SCNRenderer(device: device, options: nil)
@@ -910,7 +980,8 @@ final class WorldEyeCapture {
     func captureIfNeeded(leftCamera: SCNNode,
                          rightCamera: SCNNode,
                          now: CFTimeInterval) -> (MTLTexture?, MTLTexture?) {
-        if now - lastCaptureTime >= minInterval || framesCaptured == 0 {
+        if framesCaptured == 0 {
+            // Prime both eyes once on the first frame.
             lastCaptureTime = now
             let time = CACurrentMediaTime()
             if let lt = leftTex {
@@ -919,6 +990,17 @@ final class WorldEyeCapture {
             if let rt = rightTex {
                 rightLuminance = renderEye(camera: rightCamera, into: rt, at: time)
             }
+            framesCaptured &+= 1
+        } else if now - lastCaptureTime >= minInterval {
+            // Stagger one eye per capture tick to avoid double GPU/CPU stalls on main thread.
+            lastCaptureTime = now
+            let time = CACurrentMediaTime()
+            if captureLeftNext, let lt = leftTex {
+                leftLuminance = renderEye(camera: leftCamera, into: lt, at: time)
+            } else if let rt = rightTex {
+                rightLuminance = renderEye(camera: rightCamera, into: rt, at: time)
+            }
+            captureLeftNext.toggle()
             framesCaptured &+= 1
         }
         return (leftTex, rightTex)
@@ -1087,6 +1169,7 @@ struct WorldScreen: View {
                     topBar
                         .padding(.horizontal, 14)
                         .padding(.top, 10)
+                        .zIndex(20)
                         .reportBarHeight(top: true)
 
                     Spacer(minLength: 8)
@@ -1203,8 +1286,8 @@ struct SideSceneView: UIViewRepresentable {
         v.pointOfView = pointOfView
         v.allowsCameraControl = false
         v.isUserInteractionEnabled = false
-        v.preferredFramesPerSecond = 30
-        v.antialiasingMode = .multisampling2X
+        v.preferredFramesPerSecond = 15
+        v.antialiasingMode = .none
         v.autoenablesDefaultLighting = false
         v.backgroundColor = UIColor(red: 0.965, green: 0.957, blue: 0.949,
                                     alpha: 1)
@@ -1228,7 +1311,7 @@ struct WorldMainView: UIViewRepresentable {
                                            // camera can keep following the
                                            // animal while you steer it
         v.preferredFramesPerSecond = 60
-        v.antialiasingMode = .multisampling4X
+        v.antialiasingMode = .multisampling2X
         v.autoenablesDefaultLighting = false
         v.backgroundColor = UIColor(red: 0.965, green: 0.957, blue: 0.949,
                                     alpha: 1)
@@ -1343,7 +1426,9 @@ struct WorldHUD: View {
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.secondary)
                 }
+                .padding(.vertical, 2)
                 .foregroundStyle(.primary)
+                .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
 
@@ -1469,62 +1554,64 @@ struct WorldTransport: View {
     @ObservedObject var model: WorldModel
 
     var body: some View {
-        VStack(spacing: 7) {
-            HStack(spacing: 12) {
+        VStack(spacing: 8) {
+            // Row 1: playback + time + speed + 100%/DN mode switch (all single-line)
+            HStack(spacing: 10) {
                 Button { model.running.toggle() } label: {
                     Image(systemName: model.running ? "pause.fill" : "play.fill")
-                        .frame(width: 26, height: 26)
+                        .frame(width: 28, height: 28)
                 }
                 .buttonStyle(.bordered)
+                .fixedSize()
 
-                Text(String(format: "%.1f s simulated", model.simulatedSeconds))
-                    .font(.system(size: 11, design: .monospaced))
+                Text(String(format: "%.1f s", model.simulatedSeconds))
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
                     .lineLimit(1)
+                    .fixedSize()
+
+                Text(String(format: "%.2f×", model.live.realtime))
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .fixedSize()
 
                 Spacer(minLength: 4)
 
-                Button { model.dropFood() } label: {
-                    Label("วางอาหาร", systemImage: "leaf.fill")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-
-                Button { model.throwObject() } label: {
-                    Label("โยนวัตถุ", systemImage: "circle.fill")
-                        .font(.system(size: 10, weight: .medium))
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.mini)
-
                 Button { model.toggleControlMode() } label: {
-                    Text(model.controlMode.rawValue)
-                        .font(.system(size: 10, weight: .semibold))
+                    Text(model.controlMode == .dnOctopus ? "โหมด DN" : "คุม 100%")
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .padding(.horizontal, 4)
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(model.controlMode == .dnOctopus ? .indigo : .secondary)
-                .controlSize(.mini)
-
-                Text(String(format: "%.2f×", model.live.realtime))
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                .controlSize(.small)
+                .fixedSize()
             }
 
+            // Row 2: equal-width world actions (never wrap vertically)
             HStack(spacing: 8) {
-                Text(String(format: "%d steps · %.2f ms each",
-                            model.live.stepCount, model.live.dt * 1000))
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                Spacer(minLength: 4)
-                Text("drag to orbit · pinch to zoom")
-                    .font(.system(size: 9))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                Button { model.dropFood() } label: {
+                    Label("วางอาหาร", systemImage: "leaf.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button { model.throwObject() } label: {
+                    Label("โยนวัตถุ", systemImage: "circle.fill")
+                        .font(.system(size: 12, weight: .semibold))
+                        .lineLimit(1)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 2)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             }
         }
-        .minimumScaleFactor(0.8)
         .padding(.horizontal, 12)
         .padding(.vertical, 10)
         .liquidGlassRounded(22)

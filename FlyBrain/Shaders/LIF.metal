@@ -131,6 +131,11 @@ kernel void lifIntegrate(
     } else {
         // Exact exponential-Euler step of  tau dV/dt = -(V - V_rest) + I
         v = P.vRest + (v - P.vRest) * P.decayMembrane + I * (1.0f - P.decayMembrane);
+        // Chloride reversal floor (~ -75 mV when vRest=0 ~ -55 mV, vTh=1.0 ~ -45 mV).
+        // Prevents high in-degree neurons (e.g. Giant Fibre) from getting trapped far
+        // below rest under heavy inhibition and failing to fire on looming stimuli.
+        const float vFloor = P.vRest - 2.0f * (P.vThreshold - P.vRest);
+        v = max(v, vFloor);
         if (v >= P.vThreshold) {
             v = P.vReset;
             refractory[gid] = P.refractorySteps;
