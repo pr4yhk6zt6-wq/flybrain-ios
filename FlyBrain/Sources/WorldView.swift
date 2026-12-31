@@ -2046,7 +2046,7 @@ struct FlyEyeWorldCard: View {
                         .font(.system(size: 7.5, design: .monospaced))
                         .foregroundStyle(.white.opacity(0.65))
                 }
-                DriveMeter(value: drive, maximum: 1.0)
+                DriveMeter(value: Float(drive), maximum: 1.0)
                     .frame(height: 3.5)
                 Text("photoreceptor drive")
                     .font(.system(size: 7))
