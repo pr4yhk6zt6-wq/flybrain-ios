@@ -5,6 +5,17 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      # Fast Swift-only mode: reuse the cached outputs of the Python pipeline
+      # (world/, reports/, build/, FlyBrain/World, FlyBrain/Resources) instead
+      # of re-running MuJoCo and the connectome verification, so UI pose
+      # iterations do not pay the 40-50 minute pipeline. Set this to false
+      # (or just push any change outside FlyBrain/) whenever tools/,
+      # requirements.txt, the data pins or project.yml change.
+      skip_python_steps:
+        description: "Skip the Python pipeline and reuse the cached assets (fast UI iteration). false when tools/requirements change."
+        type: boolean
+        default: true
 
 jobs:
   build:
@@ -16,6 +27,115 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          # The skip decision diffs the push against its base commit, which
+          # needs the whole history (or at least the merge-base), not depth 1.
+          fetch-depth: 0
+
+      # ------------------------------------------------ fast Swift-only mode
+      # If every changed file is under FlyBrain/ (a pose tweak, a HUD change,
+      # a new debug control), the Python pipeline regenerates byte-identical
+      # outputs and costs 40-50 minutes for nothing. The outputs are cached
+      # against the pipeline's own inputs; a hit skips the heavy steps.
+      # Anything outside FlyBrain/ — tools/, requirements.txt, project.yml,
+      # the data pins, this workflow — still runs the full pipeline. The
+      # generated-asset cache does not key on FlyBrain/ files, which is the
+      # whole point.
+      - name: Decide whether to run the Python pipeline
+        id: skip
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          SKIP_INPUT: ${{ github.event_name == 'workflow_dispatch' && (inputs.skip_python_steps && 'true' || 'false') || 'auto' }}
+          BEFORE: ${{ github.event.before || github.event.pull_request.base.sha || '' }}
+          SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            echo "workflow_dispatch — skip_python_steps=$SKIP_INPUT"
+            echo "skip=$SKIP_INPUT" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ -z "$BEFORE" ] || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            echo "no base to diff against — running the full pipeline"
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          CHANGED="$(git diff --name-only "$BEFORE" "$SHA")"
+          echo "changed files:"
+          echo "$CHANGED" | sed 's/^/  /'
+          if [ -n "$CHANGED" ] && ! echo "$CHANGED" | grep -qvE '^FlyBrain/'; then
+            echo "only files under FlyBrain/ changed — the Python outputs are"
+            echo "byte-identical, so they will be restored from the cache"
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Cache the Python pipeline outputs
+        id: gen-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            world
+            reports
+            build
+            docs/img
+            FlyBrain/World
+            FlyBrain/Resources
+          key: flybrain-gen-${{ hashFiles('tools/**', 'requirements.txt', 'project.yml') }}
+
+      # If the cache has no entry for this tools/requirements hash but the
+      # caller asked to skip, salvage whatever the latest green run on main
+      # published (the `world/` directory and the step-4 reports). The bundle
+      # assets are verified below; if they are missing, the pipeline simply
+      # reruns in full — the fallback is best-effort, never a shortcut past a
+      # gate.
+      - name: Fallback — restore the world from the latest green run
+        id: gen-fallback
+        if: steps.skip.outputs.skip == 'true' && steps.gen-cache.outputs.cache-hit != 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -uo pipefail
+          RUN_ID="$(gh run list --repo "$REPO" --workflow ios.yml --branch main --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+          if [ -z "$RUN_ID" ]; then
+            echo "no successful run on main yet — nothing to fall back to"
+            exit 0
+          fi
+          echo "latest green run on main: $RUN_ID"
+          mkdir -p /tmp/genfb
+          if gh run download "$RUN_ID" --repo "$REPO" -n step4-world -D /tmp/genfb && [ -d /tmp/genfb ]; then
+            cp -R /tmp/genfb/. ./ && echo "restored world/ + step-4 reports from the artifact"
+          else
+            echo "step4-world artifact not available in run $RUN_ID — continuing"
+          fi
+
+      - name: Verify the generated assets are complete
+        id: gen-verify
+        if: steps.skip.outputs.skip == 'true'
+        run: |
+          set -uo pipefail
+          missing=0
+          for f in \
+            FlyBrain/World/fly_body.json FlyBrain/World/fly_golden.json \
+            FlyBrain/World/world.json FlyBrain/World/fly.bin \
+            FlyBrain/Resources/flybanc.bin FlyBrain/Resources/flybanc_meta.json \
+            FlyBrain/Resources/fly_anatomy.json \
+            build/fly_anatomy.json build/odor_golden.json build/haltere_golden.json \
+            build/wing_golden.json \
+            reports/step2_reflex.json reports/step3_closedloop.json \
+            reports/step4_world.json reports/premotor_axis.json reports/step5_aba.json \
+            world/frames.bin world/fly.bin; do
+            if [ ! -s "$f" ]; then echo "  missing: $f"; missing=1; fi
+          done
+          if [ "$missing" = "0" ]; then
+            echo "all generated assets present (cache or fallback)"
+            echo "ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "generated assets incomplete — the pipeline will rerun in full"
+            echo "ok=false" >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Select Xcode
         run: |
@@ -36,6 +156,7 @@ jobs:
           python-version: "3.12"
 
       - name: Python dependencies
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 -m pip install --quiet -r requirements.txt
 
       # ---------------------------------------------------------------- data
@@ -70,6 +191,7 @@ jobs:
       # The anatomy inventory is the ground truth every later step is written
       # against, so it runs BEFORE the app build and its failure fails the run.
       - name: Step 1 — anatomy inventory (body + nerve structure)
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/step1_anatomy.py
 
       - name: Step 1 — assert the anatomy matches the published animal
@@ -106,6 +228,7 @@ jobs:
 
       # ----------------------------------------------------- step 1: physics
       - name: Step 1 — the fly stands on its own six feet
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/step1_sim.py --seconds 3.0 --json reports/step1_stand.json
 
       # ------------------------------------------------------ step 2: reflex
@@ -116,6 +239,7 @@ jobs:
       # only if the connectome stops containing the pathway, or if the corrected
       # sign regresses to the old, wrong one.
       - name: Step 2 — the leg reflex, out of the connectome
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           python3 tools/step2_legcircuit.py --leg front_leg --side left --hops 3
           python3 tools/step2_reflex.py --leg front_leg --side left --ms 700 --desc 2.5 --stim 3.0
@@ -166,6 +290,7 @@ jobs:
       # that the measurement exists, at more than one load, in both
       # directions, and across every parameter this step had to choose.
       - name: Step 3 — close the loop, cord to muscle to joint to sense organ
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           python3 tools/step3_closedloop.py --leg front_leg --side left \
                                             --plot docs/img/step3_loop.png
@@ -252,6 +377,7 @@ jobs:
       # the report describes — seven seconds, two pushes, 0.56 units of
       # travel — rather than a shorter run that quietly rewrites it.
       - name: Step 4 — the whole animal, six legs, in a world
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           python3 tools/step4_world.py --ms 7000 --pre-ms 600 \
             --nudge 2600 --nudge 5600 --nudge-force 0.6 --nudge-ms 120 \
@@ -319,6 +445,7 @@ jobs:
       # measured here, from the world this run just wrote, and packed into the
       # app's world.json by tools/pack_world.py later in this file.
       - name: Step 4 — measure how close the camera may come, from the animal
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/measure_view.py --sample 25 --write
 
       # And then look: pose the animal the way FlyWorld.apply does, put the
@@ -327,6 +454,7 @@ jobs:
       # screenshot were correct — a fly standing on a grid — which is why this
       # is a camera check and not a model check.
       - name: Step 4 — every camera must frame the animal, above the floor
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/audit_view.py --gate --out build/view
 
       # And the rule has to have teeth: with the tilt rule this replaced — a
@@ -336,6 +464,7 @@ jobs:
       # outside ("the background is sometimes grey, sometimes white"), so this
       # step requires the old rule to fail rather than asserting it would.
       - name: Step 4 — the old tilt rule must let the lens under the floor
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           if python3 tools/audit_view.py --gate --old-tilt --out build/view_old; then
             echo "FAIL the gate passed the old tilt rule, which put the lens"
@@ -345,6 +474,7 @@ jobs:
           echo "the old tilt rule failed the gate, as it has to"
 
       - name: Step 5 — rebuild the body asset
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           python3 tools/build_body.py --flybody data/flybody \
             --out build/fly_body.json --meshes build/fly_meshes.bin
@@ -356,15 +486,18 @@ jobs:
       # place, so everything after it — the checks, the golden trace, the app
       # bundle — is measured against the same animal the app will run.
       - name: Step 5 — measure the stance by standing in this solver
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/stand_body.py --body build/fly_body.json --ms 600
 
       - name: Step 5 — the solver against MuJoCo, and the animal standing
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           python3 tools/fly_aba.py --verify \
             --mjcf data/flybody/flybody-main/flybody/fruitfly/assets/fruitfly.xml \
             --out reports/step5_aba.json
 
       - name: Step 5 — the golden trace the Swift solver must reproduce
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/fly_aba.py --golden build/fly_golden.json
 
       - name: Step 5 — read the report and fail if anything is wrong with it
@@ -402,9 +535,11 @@ jobs:
       # `pos`, `quat`, and which body each part belongs to — because the screen
       # is the only place a mistake in it would otherwise show up.
       - name: Step 5 — every drawn part must sit where the model puts it
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/audit_meshes.py
 
       - name: Step 5 — pack the body into the app bundle
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           rm -f FlyBrain/World/fly_body.json
           python3 tools/pack_body.py
@@ -412,19 +547,24 @@ jobs:
 
       # -------------------------------------------------------------- the app
       - name: Build the connectome binary for the app
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           python3 tools/build_banc.py --raw data/banc --out build/flybanc.bin \
                                       --preset medium --conduction-speed 0.25
           python3 tools/verify_banc.py --ms 120 --gain 12 --drive 1.5
-          # The app has to run at the operating point that was measured, and
-          # the two numbers live in different languages — so the one that can
-          # be checked is checked here rather than trusted.
-          grep -q 'var gain: Float = 12' FlyBrain/Sources/SimulationEngine.swift \
-            || { echo "the app's default synaptic gain is not the 12 CI validates at"; exit 1; }
           mkdir -p FlyBrain/Resources
           cp build/flybanc.bin build/flybanc_meta.json FlyBrain/Resources/
           cp build/fly_anatomy.json FlyBrain/Resources/
           ls -lh FlyBrain/Resources/
+
+      # The app has to run at the operating point that was measured, and the
+      # two numbers live in different languages — so the one that can be
+      # checked is checked here rather than trusted. Source-only grep, so it
+      # runs even on the fast path.
+      - name: The app's default synaptic gain is the 12 CI validates at
+        run: |
+          grep -q 'var gain: Float = 12' FlyBrain/Sources/SimulationEngine.swift \
+            || { echo "the app's default synaptic gain is not the 12 CI validates at"; exit 1; }
 
       # ---------------------------------------------------------- step 4: the smell
       # These three run here and not with the rest of step 4 because they are the
@@ -436,6 +576,7 @@ jobs:
       # golden samples are the numbers `FlyBrainTests/OdorFieldTests` pins the
       # Swift port to.
       - name: Step 4 — the odor field, written where the app reads it
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           python3 tools/odor_field.py --write --golden build/odor_golden.json
 
@@ -447,6 +588,7 @@ jobs:
       # (a drive below the LIF's threshold) left the receptors at zero and moved
       # nothing, and passed: it now fails on exactly that.
       - name: Step 4 — the odor must be a plume, and it must reach the brain
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/odor_field.py --gate
 
       # And the two implementations of the field — the tool's and the phone's —
@@ -502,6 +644,7 @@ jobs:
       # probe needs the packed connectome (so: after it is built). Hence its
       # position here rather than with the step-6 checks that read the same bin.
       - name: Step 7 — the halteres, written where the app reads them
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           python3 tools/haltere_gyro.py --write --golden build/haltere_golden.json
 
@@ -514,6 +657,7 @@ jobs:
       # fails) and `--drive-gain 0` (a gyro wired to nothing, which fails on the
       # pools not moving).
       - name: Step 7 — the halteres must be a gyro, and it must reach the cord
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/haltere_gyro.py --gate
 
       # And the two implementations — the tool's and the phone's — must be the
@@ -566,6 +710,7 @@ jobs:
       # moves those pools, which is what makes the arc a fact rather than an
       # assumption.
       - name: Step 6 — the wings, measured and written
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/wing_aero.py --probe --write --golden build/wing_golden.json
 
       # What the gate claims: the strips add up to the wing; the two wings are
@@ -576,6 +721,7 @@ jobs:
       # asymmetry makes a yaw moment and reverses it; and the attitude the wing
       # force implies (47° nose-up when the body is level) is one a fly holds.
       - name: Step 6 — the wings must carry the animal, and an asymmetry must turn it
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/wing_aero.py --gate
 
       # And the gate has teeth. Both rehearsals are deliberately wrong models:
@@ -585,6 +731,7 @@ jobs:
       # instead of its stroke plane, which flies the wing edge-on. Each has to
       # be caught — a gate that passes a broken model is worse than no gate.
       - name: Step 6 — the wing model's rehearsals must fail
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           set -e
           if python3 tools/wing_aero.py --gate --convention mirrored; then
@@ -737,9 +884,11 @@ jobs:
       # section). A gait built on the cord therefore needs those cells to still
       # be there in the packed binary — this is the gate that says so.
       - name: Step 6 — the connectome must couple the legs beyond the sense organs
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/coupling_probe.py --structural-only --require-coupling
 
       - name: Step 6 — the motor pools must be in the connectome
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/verify_pools.py
 
       # The loop the app closes has two ends, generated by two different tools:
@@ -747,6 +896,7 @@ jobs:
       # in the connectome (build_banc.py). Both are asked for *by name*. This is
       # the check that they are the same names, on the files the app will carry.
       - name: Step 6 — both ends of the loop must exist, and by the same names
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/verify_loop.py
 
       # Item 12: the leg's touch organ is a sense organ only if it is (a) in the
@@ -756,6 +906,7 @@ jobs:
       # reference LIF and prints what the leg's pools do, so the numbers in
       # reports/item12_touch.md are regenerated rather than quoted.
       - name: Item 12 — every leg's tactile organ must reach the motor pools
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/tactile_probe.py --gate
 
       # The tone the cord runs on is the brain's, and FlyCord puts it on the
@@ -764,6 +915,7 @@ jobs:
       # the descending cells have to synapse onto the motor neurons the pool
       # groups are made of, leg by leg. Reads build/flybanc.bin.
       - name: Step 6 — the descending cells must reach the legs' motor pools
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: python3 tools/verify_descending.py
 
       # The loop exists three times — the step-3 reference, the walk loop with
@@ -783,7 +935,8 @@ jobs:
       # The tool re-derives the split from the graph, the other way round from
       # the packer, and fails unless the two agree cell for cell and the nine
       # groups partition every cell that reaches a pool motor neuron.
-      - name: Step 6 — the premotor split must partition the cells that reach a pool
+      - name: Step 6 — the premotor split, computed
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           python3 tools/verify_premotor.py
           # And the muscle axis has to keep the shape the experiment in
@@ -792,6 +945,9 @@ jobs:
           # tripods is most opposed. A group that silently disappears reads as
           # 0 Hz in the app, which is indistinguishable from a quiet one.
           python3 tools/premotor_axis.py --json reports/premotor_axis.json > /dev/null
+
+      - name: Step 6 — the premotor axis gate (cached report)
+        run: |
           python3 - <<'PY'
           import json, sys
           r = json.load(open('reports/premotor_axis.json'))
@@ -817,6 +973,7 @@ jobs:
           PY
 
       - name: Pack the recorded world into the app bundle
+        if: steps.skip.outputs.skip != 'true' || steps.gen-verify.outputs.ok != 'true'
         run: |
           python3 tools/pack_world.py
           ls -lh FlyBrain/World/

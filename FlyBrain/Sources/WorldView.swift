@@ -277,6 +277,18 @@ enum ControlMode: String {
     case dnOctopus = "DN"
 }
 
+/// Which locomotion behaviour the pose-tuning sheet forces, if any.
+/// `Auto` keeps the brain-driven state machine; the rest pin the animal into
+/// one behaviour so a pose can be inspected (and tuned) in isolation on a
+/// real device. Debug-only; never touched by CI beyond compiling.
+enum PosePreviewMode: String, CaseIterable {
+    case auto = "Auto"
+    case forceWalk = "Walk"
+    case forceIdle = "Idle"
+    case forceGroom = "Groom"
+    case forceFly = "Fly"
+}
+
 @MainActor
 final class WorldModel: ObservableObject {
     /// Running, or paused mid-stance.
@@ -418,6 +430,91 @@ final class WorldModel: ObservableObject {
     @Published private(set) var rightEyeImage: UIImage?
     @Published private(set) var leftEyeDrive: Double = 0
     @Published private(set) var rightEyeDrive: Double = 0
+
+    // MARK: - Live pose tuning (the debug sheet)
+    /// Stance fraction of the stride (0.35...0.75). Default matches the
+    /// CPG-ish 0.58 the armadillo paper and Drosophila kinematics suggest.
+    @Published var tuningDuty: Double = 0.58
+    /// Coxa sweep / leg-swing amplitude multiplier.
+    @Published var tuningAmpScale: Double = 1.0
+    /// Femur/tibia lift multiplier.
+    @Published var tuningLiftScale: Double = 1.0
+    /// Gait frequency multiplier (phase advance per second).
+    @Published var tuningHzScale: Double = 1.0
+    /// Wing fold offsets added to the wing joints, mirrored by side (rad).
+    @Published var tuningFoldYaw: Double = 0.0
+    @Published var tuningFoldPitch: Double = 0.0
+    @Published var tuningFoldRoll: Double = 0.0
+    /// Wingbeat stroke amplitude multiplier.
+    @Published var tuningStrokeAmp: Double = 1.0
+    /// Wingbeat frequency multiplier.
+    @Published var tuningWingHz: Double = 1.0
+    /// Flip the sign of one joint drive — fixes inverted joints on device
+    /// without a rebuild.
+    @Published var tuningFlipSwing: Bool = false
+    @Published var tuningFlipFemur: Bool = false
+    @Published var tuningFlipTibia: Bool = false
+    @Published var tuningFlipWingFwd: Bool = false
+    /// Behaviour forced by the pose-tuning sheet; `.auto` = brain decides.
+    @Published var posePreview: PosePreviewMode = .auto
+    /// Transient feedback for the Copy button (cleared after ~1.5 s).
+    @Published private(set) var poseCopied = false
+
+    /// The shipped defaults, for the Reset button.
+    static let poseTuningDefaults: (duty: Double, amp: Double, lift: Double, hz: Double,
+                                    foldYaw: Double, foldPitch: Double, foldRoll: Double,
+                                    strokeAmp: Double, wingHz: Double) =
+        (0.58, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 1.0, 1.0)
+
+    func resetPoseTuning() {
+        let d = Self.poseTuningDefaults
+        tuningDuty = d.duty
+        tuningAmpScale = d.amp
+        tuningLiftScale = d.lift
+        tuningHzScale = d.hz
+        tuningFoldYaw = d.foldYaw
+        tuningFoldPitch = d.foldPitch
+        tuningFoldRoll = d.foldRoll
+        tuningStrokeAmp = d.strokeAmp
+        tuningWingHz = d.wingHz
+        tuningFlipSwing = false
+        tuningFlipFemur = false
+        tuningFlipTibia = false
+        tuningFlipWingFwd = false
+        posePreview = .auto
+    }
+
+    /// Copies the tuned values as clean JSON, ready to paste into a source
+    /// file or a message — the fastest way to fold a device-tuned pose back
+    /// into the code.
+    func copyPoseTuning() {
+        let payload: [String: Any] = [
+            "duty": tuningDuty,
+            "ampScale": tuningAmpScale,
+            "liftScale": tuningLiftScale,
+            "hzScale": tuningHzScale,
+            "foldYaw": tuningFoldYaw,
+            "foldPitch": tuningFoldPitch,
+            "foldRoll": tuningFoldRoll,
+            "strokeAmp": tuningStrokeAmp,
+            "wingHz": tuningWingHz,
+            "flipSwing": tuningFlipSwing,
+            "flipFemur": tuningFlipFemur,
+            "flipTibia": tuningFlipTibia,
+            "flipWingFwd": tuningFlipWingFwd,
+            "posePreview": posePreview.rawValue,
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload,
+                                                  options: [.prettyPrinted, .sortedKeys]),
+           let json = String(data: data, encoding: .utf8) {
+            UIPasteboard.general.string = json
+        }
+        poseCopied = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.poseCopied = false
+        }
+    }
+
     private var dnAutoFlightTimer: Double = 0
     /// Set once the DN driver has been lifted out of the resting body pose
     /// (see `ensureDNInitFromRest()`).
@@ -843,6 +940,25 @@ final class WorldModel: ObservableObject {
             }
         }
 
+        // Debug sheet: pin the animal into one behaviour regardless of what
+        // the brain is doing, so a pose can be tuned in isolation.
+        switch posePreview {
+        case .auto:
+            break
+        case .forceWalk:
+            speed = 0.20; turnRate = 0.0; grooming = false; feeding = false
+            dnFlying = false; dnTargetAlt = 0.0
+        case .forceIdle:
+            speed = 0.0; turnRate = 0.0; grooming = false; feeding = false
+            dnFlying = false; dnTargetAlt = 0.0
+        case .forceGroom:
+            speed = 0.0; turnRate = 0.0; grooming = true; feeding = false
+            dnFlying = false; dnTargetAlt = 0.0
+        case .forceFly:
+            speed = 0.30; turnRate = 0.0; grooming = false; feeding = false
+            dnFlying = true; dnTargetAlt = 0.28
+        }
+
         // Smooth vertical flight / landing altitude
         let altLerp = min(1.0, dt * (dnTargetAlt > dnFlightAlt ? 4.8 : 3.2))
         dnFlightAlt += (dnTargetAlt - dnFlightAlt) * altLerp
@@ -864,7 +980,7 @@ final class WorldModel: ObservableObject {
         }
 
         if speed > 0.005 && dnFlightAlt < 0.03 {
-            dnGaitPhase += dt * (5.0 + 22.0 * speed + 2.8 * abs(turnRate))
+            dnGaitPhase += dt * (5.0 + 22.0 * speed + 2.8 * abs(turnRate)) * tuningHzScale
         }
         applyDNTripodPose(grooming: grooming, feeding: feeding)
     }
@@ -996,21 +1112,38 @@ final class WorldModel: ObservableObject {
                     dyn.q[ti] = leg.restTibia + (0.48 - 0.26 * rub)
                 }
             } else if dnSpeed > 0.005 {
-                // NeuroMechFly v2 CPG tripod gait using the rig's own qposSign + segment amplitudes
+                // NeuroMechFly v2 CPG tripod gait, live-tuned: the stride is
+                // duty-shaped (swing is `1 - tuningDuty` of the cycle,
+                // peaked mid-swing) instead of a raw cosine, and every drive
+                // is scaled/flippable from the debug sheet.
                 let sideGain = (leg.side > 0) ? leftGain : rightGain
                 let segAmp: Double = (leg.segKind == 0) ? 1.15 : ((leg.segKind == 1) ? 0.95 : 1.05)
                 let phi = dnGaitPhase + leg.tripod
-                // Smooth asymmetric stance/swing shaping (faster lifted swing, steady grounded stance)
-                let sWave = sin(phi)
-                let cWave = cos(phi)
-                let swing = pow(max(0.0, cWave), 0.75)
-                let sweep = sWave * 0.34 * baseStride * sideGain * segAmp
-                let liftScale = max(0.4, abs(sideGain)) * baseStride * segAmp
-                let liftFemur = swing * 0.36 * liftScale
-                let bendTibia = swing * 0.42 * liftScale
+                let twoPi = 2 * Double.pi
+                var u = phi.truncatingRemainder(dividingBy: twoPi)
+                if u < 0 { u += twoPi }
+                let swingFrac = max(0.08, min(0.92, 1.0 - tuningDuty))
+                let swingSign: Double = tuningFlipSwing ? -1.0 : 1.0
+                let femurSign: Double = tuningFlipFemur ? -1.0 : 1.0
+                let tibiaSign: Double = tuningFlipTibia ? -1.0 : 1.0
+                let swing: Double
+                let sweepRaw: Double
+                if u < swingFrac * twoPi {
+                    let p = u / (swingFrac * twoPi)               // 0...1 through swing
+                    swing = pow(sin(.pi * p), 0.75)
+                    sweepRaw = (p - 0.5) * 2.0                     // -1 → +1 through swing
+                } else {
+                    let p = (u - swingFrac * twoPi) / ((1.0 - swingFrac) * twoPi)
+                    swing = 0.0                                    // foot planted
+                    sweepRaw = (0.5 - p) * 2.0                     // +1 → -1 through stance
+                }
+                let sweep = swingSign * sweepRaw * 0.34 * baseStride * sideGain * segAmp * tuningAmpScale
+                let liftGain = max(0.4, abs(sideGain)) * baseStride * segAmp * tuningLiftScale
+                let liftFemur = swing * 0.36 * liftGain
+                let bendTibia = swing * 0.42 * liftGain
                 if let ci = leg.coxa, ci < dyn.q.count { dyn.q[ci] = leg.restCoxa + leg.coxaSign * sweep }
-                if let fi = leg.femur, fi < dyn.q.count { dyn.q[fi] = leg.restFemur + leg.femurSign * liftFemur }
-                if let ti = leg.tibia, ti < dyn.q.count { dyn.q[ti] = leg.restTibia + leg.tibiaSign * bendTibia }
+                if let fi = leg.femur, fi < dyn.q.count { dyn.q[fi] = leg.restFemur + femurSign * leg.femurSign * liftFemur }
+                if let ti = leg.tibia, ti < dyn.q.count { dyn.q[ti] = leg.restTibia + tibiaSign * leg.tibiaSign * bendTibia }
             } else {
                 // Subtle standing fidget (never completely frozen)
                 let fidget = sin(dnAnimClock * 2.4 + leg.tripod) * 0.025
@@ -1020,18 +1153,34 @@ final class WorldModel: ObservableObject {
             }
         }
 
-        // Wingbeats during flight (or subtle resting posture when walking)
-        let wingPhase = dnAnimClock * 42.0 // aliased visual buzz at display rate
+        // Wingbeats during flight (or subtle resting posture when walking).
+        // Fold offsets are mirrored by side (folding is symmetric); the
+        // stroke frequency and amplitude are live-tunable from the sheet.
+        let wingPhase = dnAnimClock * 42.0 * tuningWingHz // aliased visual buzz at display rate
+        let fwdSign: Double = tuningFlipWingFwd ? -1.0 : 1.0
         for w in dnWingJoints {
+            var q = w.rest
+            // Fold signs. MuJoCo keeps every hinge axis in the shared global
+            // frame, so: yaw (sweep back) and roll (fold down) fold both
+            // wings the same world-space way only with a side-mirrored sign;
+            // pitch rotates about the lateral axis, where a uniform offset
+            // changes both wings' angle of attack together (the report lists
+            // wing_pitch_left, axis +y — the right wing shares the frame).
+            // If a joint turns out inverted on device, flipWingFwd or a
+            // negative slider value is the fix.
+            if w.name.contains("yaw") { q += tuningFoldYaw * w.side }
+            if w.name.contains("roll") { q += tuningFoldRoll * w.side }
+            if w.name.contains("pitch") || w.name.contains("rot") { q += tuningFoldPitch }
             if airborne {
                 if w.name.contains("pitch") || w.name.contains("rot") {
-                    dyn.q[w.idx] = w.rest + sin(wingPhase + .pi * 0.5) * 0.45 * airBlend
+                    q += sin(wingPhase + .pi * 0.5) * 0.45 * tuningStrokeAmp * airBlend
                 } else {
-                    dyn.q[w.idx] = w.rest + sin(wingPhase) * 0.85 * airBlend * w.side
+                    q += sin(wingPhase) * 0.85 * tuningStrokeAmp * airBlend * w.side * fwdSign
                 }
             } else {
-                dyn.q[w.idx] = w.rest + sin(dnAnimClock * 1.8) * 0.02 * w.side
+                q += sin(dnAnimClock * 1.8) * 0.02 * w.side
             }
+            dyn.q[w.idx] = q
         }
 
         // Head bobbing during grooming / feeding / fidget
@@ -1398,6 +1547,9 @@ struct WorldScreen: View {
     @State private var leftOffset = CGSize(width: -118, height: 220)
     @State private var rightOffset = CGSize(width: 118, height: 220)
     @State private var showPanes = true
+    /// The live pose-tuning sheet — collapsed by default so it never clutters
+    /// the scene; a small slider button in the corner opens it.
+    @State private var showPoseDebug = false
     /// Measured, not assumed: the bars report their own heights and the panes
     /// are confined to the gap between them.
     @State private var bars = BarHeight()
@@ -1455,6 +1607,37 @@ struct WorldScreen: View {
                         .reportBarHeight(top: false)
                 }
 
+                // The pose-tuning toggle: subtle, bottom-right corner,
+                // collapsed by default.
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        poseDebugToggle
+                            .padding(.trailing, 14)
+                            .padding(.bottom, 118)
+                    }
+                }
+                .zIndex(30)
+
+                if showPoseDebug {
+                    VStack {
+                        Spacer()
+                        HStack {
+                            Spacer()
+                            PoseDebugSheet(model: model) {
+                                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                                    showPoseDebug = false
+                                }
+                            }
+                            .padding(.trailing, 14)
+                            .padding(.bottom, 168)
+                        }
+                    }
+                    .zIndex(31)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92, anchor: .bottomTrailing)))
+                }
+
                 // The two flanking cameras, floating over the scene — each
                 // confined to its own half of the gap between the bars.
                 if showPanes {
@@ -1504,6 +1687,23 @@ struct WorldScreen: View {
             // shrink and never sit under a readout.
             .fixedSize()
         }
+    }
+
+    /// The tiny slider button that opens the live pose-tuning sheet.
+    private var poseDebugToggle: some View {
+        Button {
+            withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                showPoseDebug.toggle()
+            }
+        } label: {
+            Image(systemName: "slider.horizontal.3")
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(showPoseDebug ? Color.white : .secondary)
+                .frame(width: 32, height: 32)
+                .background(showPoseDebug ? Color.indigo.opacity(0.85) : Color.black.opacity(0.28),
+                            in: Circle())
+        }
+        .accessibilityLabel("Pose tuning")
     }
 
     private func roundButton(_ system: String,
@@ -1598,6 +1798,129 @@ struct WorldMainView: UIViewRepresentable {
     func updateUIView(_ v: SCNView, context: Context) {
         if v.scene !== model.world.scene { v.scene = model.world.scene }
         if v.pointOfView !== model.rig.main { v.pointOfView = model.rig.main }
+    }
+}
+
+// MARK: - Live pose tuning (debug)
+
+/// The collapsible live tuner. Every control is bound straight to the
+/// WorldModel's tuning properties, which `applyDNTripodPose()` reads on each
+/// frame — changes take effect immediately, on a real device, with no
+/// rebuild. Collapse it (slider button, bottom-right) and it is invisible.
+struct PoseDebugSheet: View {
+    @ObservedObject var model: WorldModel
+    let onClose: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "slider.horizontal.3")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("POSE TUNING")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                Spacer(minLength: 4)
+                Button(action: onClose) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 11, weight: .bold))
+                }
+                .buttonStyle(.plain)
+            }
+            .foregroundStyle(.white.opacity(0.9))
+
+            // Mode preview — force one behaviour while Auto stays brain-driven.
+            Picker("mode", selection: $model.posePreview) {
+                ForEach(PosePreviewMode.allCases, id: \.self) { m in
+                    Text(m.rawValue).tag(m)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+
+            sectionLabel("WALKING")
+            sliderRow("duty (stance)", $model.tuningDuty, 0.35...0.75, "%.2f")
+            sliderRow("amp ×", $model.tuningAmpScale, 0.4...1.8)
+            sliderRow("lift ×", $model.tuningLiftScale, 0.4...1.8)
+            sliderRow("gait Hz ×", $model.tuningHzScale, 0.5...2.0)
+
+            sectionLabel("WINGS")
+            sliderRow("fold yaw (rad)", $model.tuningFoldYaw, -1.2...1.2)
+            sliderRow("fold pitch (rad)", $model.tuningFoldPitch, -1.2...1.2)
+            sliderRow("fold roll (rad)", $model.tuningFoldRoll, -1.2...1.2)
+            sliderRow("stroke ×", $model.tuningStrokeAmp, 0.2...2.0)
+            sliderRow("wing Hz ×", $model.tuningWingHz, 0.2...2.0)
+
+            sectionLabel("SIGN FLIPS")
+            HStack(spacing: 10) {
+                flipToggle("swing", $model.tuningFlipSwing)
+                flipToggle("femur", $model.tuningFlipFemur)
+                flipToggle("tibia", $model.tuningFlipTibia)
+                flipToggle("wing fwd", $model.tuningFlipWingFwd)
+            }
+
+            HStack(spacing: 8) {
+                Button {
+                    model.copyPoseTuning()
+                } label: {
+                    Label(model.poseCopied ? "copied ✓" : "copy values",
+                          systemImage: model.poseCopied ? "checkmark" : "doc.on.doc")
+                        .font(.system(size: 10, weight: .semibold))
+                        .frame(maxWidth: .infinity)
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.indigo)
+                .controlSize(.small)
+
+                Button("reset") { model.resetPoseTuning() }
+                    .font(.system(size: 10, weight: .semibold))
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .frame(width: 252)
+        .frame(maxHeight: 470)
+        .background(.ultraThinMaterial)
+        .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .overlay(RoundedRectangle(cornerRadius: 16, style: .continuous)
+            .stroke(Color.white.opacity(0.22), lineWidth: 1))
+        .shadow(color: .black.opacity(0.4), radius: 12, y: 6)
+    }
+
+    @ViewBuilder
+    private func sectionLabel(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 8, weight: .bold, design: .monospaced))
+            .foregroundStyle(.white.opacity(0.55))
+            .padding(.top, 2)
+    }
+
+    @ViewBuilder
+    private func sliderRow(_ label: String, _ value: Binding<Double>,
+                           _ range: ClosedRange<Double>, _ fmt: String = "%.2f") -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: 4) {
+                Text(label)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(.white.opacity(0.85))
+                Spacer(minLength: 4)
+                Text(String(format: fmt, value.wrappedValue))
+                    .font(.system(size: 9, design: .monospaced))
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+            Slider(value: value, in: range)
+                .tint(.indigo)
+        }
+    }
+
+    @ViewBuilder
+    private func flipToggle(_ label: String, _ value: Binding<Bool>) -> some View {
+        Toggle(isOn: value) {
+            Text(label)
+                .font(.system(size: 9, weight: .medium))
+        }
+        .toggleStyle(.button)
+        .controlSize(.mini)
+        .tint(value.wrappedValue ? .orange : .secondary)
     }
 }
 
