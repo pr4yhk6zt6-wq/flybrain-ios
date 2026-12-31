@@ -437,7 +437,7 @@ final class WorldModel: ObservableObject {
     private var dnSpeed: Double = 0
     private var dnTurnRate: Double = 0
     private var dnBaseZ: Double = 0
-    private var dnLegJoints: [(key: String, isFront: Bool, coxa: Int?, femur: Int?, tibia: Int?, restCoxa: Double, restFemur: Double, restTibia: Double, tripod: Double, side: Double)] = []
+    private var dnLegJoints: [(key: String, isFront: Bool, segKind: Int, coxa: Int?, femur: Int?, tibia: Int?, restCoxa: Double, restFemur: Double, restTibia: Double, coxaSign: Double, femurSign: Double, tibiaSign: Double, tripod: Double, side: Double)] = []
     private var dnWingJoints: [(idx: Int, rest: Double, side: Double, name: String)] = []
     private var dnHeadJoints: [(idx: Int, rest: Double, name: String)] = []
     private var dnAbdomenJoints: [(idx: Int, rest: Double, name: String)] = []
@@ -460,7 +460,7 @@ final class WorldModel: ObservableObject {
     /// How many 1 ms steps of connectome this screen asks for per frame. Started
     /// at 4 and moved by what the device actually manages, the same way the Map
     /// screen's renderer moves its own.
-    private var cordStepsPerFrame = 4
+    private var cordStepsPerFrame = 1
     private var lastCordMS = 0
 
     private var link: CADisplayLink?
@@ -570,9 +570,14 @@ final class WorldModel: ObservableObject {
             eyeVisionLine = String(format: "eyes seeing world · L %.2f R %.2f (%d frames)",
                                    ec.leftLuminance, ec.rightLuminance, ec.framesCaptured)
         }
-        let affordable = Int((wallSeconds * 1000.0 * 1.2).rounded(.up))
-        engine.pump(count: min(cordStepsPerFrame, max(1, affordable)),
-                    leftEye: leftEyeTex, rightEye: rightEyeTex)
+        // Throttle synchronous Metal brain pump to ~20 Hz so the 3D fly stays silky 60 FPS.
+        let nowPump = CFAbsoluteTimeGetCurrent()
+        if nowPump - lastCordPumpTime >= 0.050 {
+            lastCordPumpTime = nowPump
+            let affordable = Int((wallSeconds * 1000.0 * 1.2).rounded(.up))
+            engine.pump(count: min(cordStepsPerFrame, max(1, affordable)),
+                        leftEye: leftEyeTex, rightEye: rightEyeTex)
+        }
 
         // Adapt on what the connectome actually managed over the last window, so
         // a slow phone runs the cord slowly and says so rather than pretending.
@@ -590,7 +595,7 @@ final class WorldModel: ObservableObject {
             lastCordPulse = engine.stats.simulatedMilliseconds
             if cordRealtime < 0.85 && cordStepsPerFrame > 1 {
                 cordStepsPerFrame -= 1
-            } else if cordRealtime > 1.0 && cordStepsPerFrame < 24 {
+            } else if cordRealtime > 1.0 && cordStepsPerFrame < 2 {
                 cordStepsPerFrame += 1
             }
         }
@@ -614,6 +619,7 @@ final class WorldModel: ObservableObject {
         }
     }
 
+    private var lastCordPumpTime: CFTimeInterval = 0
     private var lastCordAdapt: CFTimeInterval = 0
     private var lastCordPulse = 0
 
@@ -875,16 +881,38 @@ final class WorldModel: ObservableObject {
             let coxaIdx = coxaJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
             let femurIdx = femurJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
             let tibiaIdx = tibiaJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
-            let side: Double = key.contains("left") ? 1.0 : -1.0
-            let isFront = key.contains("front") || key.contains("T1")
-            let phaseOffset: Double = tripodA.contains(key) ? 0.0 : .pi
+            let side: Double = (leg.side.lowercased() == "left" || key.contains("left")) ? 1.0 : -1.0
+            let segLower = leg.segment.lowercased()
+            let segKind: Int = (segLower.contains("front") || key.contains("T1") || key.contains("front")) ? 0
+                : ((segLower.contains("mid") || key.contains("T2") || key.contains("middle")) ? 1 : 2)
+            let isFront = (segKind == 0)
+            // M-tripod phase offset (Chun et al., eLife 2021): front leads middle slightly, hind lags
+            let mOffset: Double = (segKind == 0) ? 0.14 : ((segKind == 1) ? 0.0 : -0.14)
+            let phaseOffset: Double = (tripodA.contains(key) ? 0.0 : .pi) + mOffset
+
+            // Read real qposSign from flybody's own pool definitions (like GFly / FlyGym)
+            var coxaSign: Double = side
+            var femurSign: Double = -1.0
+            var tibiaSign: Double = 1.0
+            for (_, pool) in leg.pools {
+                let act = pool.action.lowercased()
+                if pool.joint == coxaJ?.name && (act.contains("protract") || act.contains("forward") || act.contains("swing")) {
+                    coxaSign = Double(pool.qposSign == 0 ? 1 : pool.qposSign)
+                } else if pool.joint == femurJ?.name && (act.contains("lift") || act.contains("flex")) {
+                    femurSign = Double(pool.qposSign == 0 ? -1 : pool.qposSign)
+                } else if pool.joint == tibiaJ?.name && (act.contains("flex") || act.contains("bend")) {
+                    tibiaSign = Double(pool.qposSign == 0 ? 1 : pool.qposSign)
+                }
+            }
             dnLegJoints.append((
                 key: key,
                 isFront: isFront,
+                segKind: segKind,
                 coxa: coxaIdx, femur: femurIdx, tibia: tibiaIdx,
                 restCoxa: coxaJ?.rest ?? 0.0,
                 restFemur: femurJ?.rest ?? 0.0,
                 restTibia: tibiaJ?.rest ?? 0.0,
+                coxaSign: coxaSign, femurSign: femurSign, tibiaSign: tibiaSign,
                 tripod: phaseOffset,
                 side: side
             ))
@@ -968,17 +996,21 @@ final class WorldModel: ObservableObject {
                     dyn.q[ti] = leg.restTibia + (0.48 - 0.26 * rub)
                 }
             } else if dnSpeed > 0.005 {
-                // Real alternating tripod gait with differential turning gains
+                // NeuroMechFly v2 CPG tripod gait using the rig's own qposSign + segment amplitudes
                 let sideGain = (leg.side > 0) ? leftGain : rightGain
+                let segAmp: Double = (leg.segKind == 0) ? 1.15 : ((leg.segKind == 1) ? 0.95 : 1.05)
                 let phi = dnGaitPhase + leg.tripod
-                let swing = max(0.0, cos(phi))
-                let sweep = sin(phi) * 0.25 * baseStride * sideGain * leg.side
-                let liftScale = max(0.35, abs(sideGain)) * baseStride
-                let liftFemur = swing * 0.28 * liftScale
-                let bendTibia = swing * 0.32 * liftScale
-                if let ci = leg.coxa, ci < dyn.q.count { dyn.q[ci] = leg.restCoxa + sweep }
-                if let fi = leg.femur, fi < dyn.q.count { dyn.q[fi] = leg.restFemur - liftFemur }
-                if let ti = leg.tibia, ti < dyn.q.count { dyn.q[ti] = leg.restTibia + bendTibia }
+                // Smooth asymmetric stance/swing shaping (faster lifted swing, steady grounded stance)
+                let sWave = sin(phi)
+                let cWave = cos(phi)
+                let swing = pow(max(0.0, cWave), 0.75)
+                let sweep = sWave * 0.34 * baseStride * sideGain * segAmp
+                let liftScale = max(0.4, abs(sideGain)) * baseStride * segAmp
+                let liftFemur = swing * 0.36 * liftScale
+                let bendTibia = swing * 0.42 * liftScale
+                if let ci = leg.coxa, ci < dyn.q.count { dyn.q[ci] = leg.restCoxa + leg.coxaSign * sweep }
+                if let fi = leg.femur, fi < dyn.q.count { dyn.q[fi] = leg.restFemur + leg.femurSign * liftFemur }
+                if let ti = leg.tibia, ti < dyn.q.count { dyn.q[ti] = leg.restTibia + leg.tibiaSign * bendTibia }
             } else {
                 // Subtle standing fidget (never completely frozen)
                 let fidget = sin(dnAnimClock * 2.4 + leg.tripod) * 0.025
@@ -1003,7 +1035,8 @@ final class WorldModel: ObservableObject {
         }
 
         // Head bobbing during grooming / feeding / fidget
-        let headNod = grooming ? sin(dnAnimClock * 7.5) * 0.14 : (feeding ? -0.18 + sin(dnAnimClock * 6.0) * 0.06 : sin(dnAnimClock * 1.9) * 0.04)
+        // Head stabilization opposing body pitch/bob (NeuroMechFly v2 mechanosensory feedback)
+        let headNod = grooming ? sin(dnAnimClock * 7.5) * 0.14 : (feeding ? -0.18 + sin(dnAnimClock * 6.0) * 0.06 : -pitchAngle * 0.85 + sin(dnAnimClock * 1.9) * 0.025)
         for h in dnHeadJoints {
             dyn.q[h.idx] = h.rest + headNod
         }
@@ -1180,8 +1213,8 @@ final class WorldModel: ObservableObject {
 /// `right eye` panes and writes it into two tiny `.r8Unorm` luminance textures
 /// so the brain's `sampleRetina` kernel genuinely sees the simulated world.
 final class WorldEyeCapture {
-    let width = 160
-    let height = 108
+    let width = 48
+    let height = 32
     private let renderer: SCNRenderer
     private let leftTex: MTLTexture?
     private let rightTex: MTLTexture?
@@ -1193,7 +1226,7 @@ final class WorldEyeCapture {
     private(set) var rightLuminance: Float = 0
     private(set) var framesCaptured: Int = 0
     private var lastCaptureTime: CFTimeInterval = 0
-    private let minInterval: CFTimeInterval = 1.0 / 24.0   // ~12 Hz per eye staggered (fly excluded!)
+    private let minInterval: CFTimeInterval = 1.0 / 3.0    // ~1.5 Hz/eye staggered (zero main-thread stall)
     private var captureLeftNext = true
 
     init(device: MTLDevice, scene: SCNScene) {
@@ -1555,7 +1588,7 @@ struct WorldMainView: UIViewRepresentable {
                                            // camera can keep following the
                                            // animal while you steer it
         v.preferredFramesPerSecond = 60
-        v.antialiasingMode = .multisampling2X
+        v.antialiasingMode = .none
         v.autoenablesDefaultLighting = false
         v.backgroundColor = UIColor(red: 0.965, green: 0.957, blue: 0.949,
                                     alpha: 1)
