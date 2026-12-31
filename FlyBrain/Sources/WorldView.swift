@@ -411,9 +411,17 @@ final class WorldModel: ObservableObject {
     @Published private(set) var worldActionLine = ""
     /// Toggle between full 102-joint CPU physics (`100%`) and high-level
     /// octopus/descending-neuron mode (`DN`, skips 10 kHz physics for 60 FPS).
-    @Published var controlMode: ControlMode = .fullPhysics
+    @Published var controlMode: ControlMode = .dnOctopus
     @Published private(set) var dnStateLabel = "idle"
     @Published private(set) var dnFlying = false
+    @Published private(set) var leftEyeImage: UIImage?
+    @Published private(set) var rightEyeImage: UIImage?
+    @Published private(set) var leftEyeDrive: Double = 0
+    @Published private(set) var rightEyeDrive: Double = 0
+    private var dnAutoFlightTimer: Double = 0
+    /// Set once the DN driver has been lifted out of the resting body pose
+    /// (see `ensureDNInitFromRest()`).
+    private var dnRestInitDone = false
     private var dnPos = SIMD3<Double>(0, 0, 0)
     private var dnYaw: Double = 0
     private var prevEyeLumL: Float = 0.5
@@ -555,6 +563,10 @@ final class WorldModel: ObservableObject {
         let (leftEyeTex, rightEyeTex) = eyeCapture?.captureIfNeeded(
             leftCamera: rig.left, rightCamera: rig.right, now: nowWall) ?? (nil, nil)
         if let ec = eyeCapture, ec.framesCaptured > 0 {
+            if leftEyeImage !== ec.leftImage { leftEyeImage = ec.leftImage }
+            if rightEyeImage !== ec.rightImage { rightEyeImage = ec.rightImage }
+            leftEyeDrive = Double(ec.leftLuminance)
+            rightEyeDrive = Double(ec.rightLuminance)
             eyeVisionLine = String(format: "eyes seeing world · L %.2f R %.2f (%d frames)",
                                    ec.leftLuminance, ec.rightLuminance, ec.framesCaptured)
         }
@@ -681,7 +693,7 @@ final class WorldModel: ObservableObject {
             dnPos = SIMD3<Double>(live.dynamics.rootPos.x, live.dynamics.rootPos.y, live.dynamics.rootPos.z)
             dnBaseZ = live.dynamics.rootPos.z
             let q = live.dynamics.rootQuat
-            dnYaw = atan2(2 * (q.x * q.w + q.y * q.z), 1 - 2 * (q.z * q.z + q.w * q.w))
+            dnYaw = atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
             dnEvadeTimer = 0
             ensureDNLegCache()
             controlMode = .dnOctopus
@@ -807,6 +819,15 @@ final class WorldModel: ObservableObject {
             if sin(dnAnimClock * 0.27) > 0.96 {
                 dnGroomTimer = 2.4
             }
+            // Occasional autonomous short exploratory flight hop (no manual button needed)
+            dnAutoFlightTimer += dt
+            if dnAutoFlightTimer > 14.0 {
+                dnAutoFlightTimer = 0.0
+                dnEvadeTimer = 1.6
+                dnEvadeTurn = sin(dnAnimClock * 1.7) >= 0 ? 1.0 : -1.0
+                dnFlying = true
+                dnTargetAlt = 0.24
+            }
         } else {
             dnStateLabel = "idle (fidget)"
             speed = 0.0
@@ -903,11 +924,13 @@ final class WorldModel: ObservableObject {
                 : sin(dnAnimClock * 3.2) * 0.002)
         dyn.rootPos = Vec3(dnPos.x, dnPos.y, dnBaseZ + dnFlightAlt + bobZ)
 
-        // Slight body roll into turns & forward pitch during flight / feeding
-        let bankRoll = max(-0.28, min(0.28, -dnTurnRate * (airborne ? 0.14 : 0.045)))
+        // Gentle upright-safe bank & pitch (returns strictly to 0 when grounded)
+        let bankRoll = airborne
+            ? max(-0.16, min(0.16, -dnTurnRate * 0.08 * airBlend))
+            : 0.0
         let pitchAngle = airborne
-            ? 0.22
-            : (feeding ? -0.10 : (grooming ? 0.08 : 0.0))
+            ? (0.14 * airBlend)
+            : (feeding ? -0.06 : (grooming ? 0.05 : 0.0))
 
         let qYaw = Quat(cos(dnYaw * 0.5), 0, 0, sin(dnYaw * 0.5))
         let qPitch = Quat(cos(pitchAngle * 0.5), 0, sin(pitchAngle * 0.5), 0)
@@ -1077,7 +1100,34 @@ final class WorldModel: ObservableObject {
         cord?.odorDrive = odorDrive
     }
 
+    /// One-time bring-up, run before the first frame is posed:
+    /// hides the fly's own mesh from its eye cameras (world = 0x1, fly = 0x2,
+    /// main camera = 0x3, eye cameras = 0x1) and lifts the DN driver —
+    /// position, base height, Z-up yaw — out of the resting body pose, so
+    /// booting straight into DN mode starts where the animal was stood up
+    /// instead of at the origin. Re-syncing after switching back from 100%
+    /// is `toggleControlMode()`'s job; doing it every frame here would
+    /// accumulate `dnBaseZ`/`dnYaw` drift through `applyDNTripodPose()`.
+    private func ensureDNInitFromRest() {
+        guard !dnRestInitDone else { return }
+        dnRestInitDone = true
+        for n in world.nodes {
+            n.categoryBitMask = 0x2
+        }
+        rig.main.camera?.categoryBitMask = 0x3
+        rig.left.camera?.categoryBitMask = 0x1
+        rig.right.camera?.categoryBitMask = 0x1
+        dnPos = SIMD3<Double>(live.dynamics.rootPos.x, live.dynamics.rootPos.y,
+                              live.dynamics.rootPos.z)
+        dnBaseZ = live.dynamics.rootPos.z
+        let initQ = live.dynamics.rootQuat
+        dnYaw = atan2(2.0 * (initQ.w * initQ.z + initQ.x * initQ.y),
+                      1.0 - 2.0 * (initQ.y * initQ.y + initQ.z * initQ.z))
+        ensureDNLegCache()
+    }
+
     func render() {
+        ensureDNInitFromRest()
         if controlMode == .fullPhysics {
             if let animal = world.scene.rootNode.childNode(withName: "animal", recursively: false) {
                 animal.position = SCNVector3(0, 0, 0)
@@ -1132,18 +1182,20 @@ final class WorldModel: ObservableObject {
 /// `right eye` panes and writes it into two tiny `.r8Unorm` luminance textures
 /// so the brain's `sampleRetina` kernel genuinely sees the simulated world.
 final class WorldEyeCapture {
-    let width = 48
-    let height = 32
+    let width = 96
+    let height = 64
     private let renderer: SCNRenderer
     private let leftTex: MTLTexture?
     private let rightTex: MTLTexture?
     private var rgbaBuf: [UInt8]
     private var lumaBuf: [UInt8]
+    private(set) var leftImage: UIImage?
+    private(set) var rightImage: UIImage?
     private(set) var leftLuminance: Float = 0
     private(set) var rightLuminance: Float = 0
     private(set) var framesCaptured: Int = 0
     private var lastCaptureTime: CFTimeInterval = 0
-    private let minInterval: CFTimeInterval = 1.0 / 5.0    // ~5 Hz staggered (1 eye/tick)
+    private let minInterval: CFTimeInterval = 1.0 / 8.0    // ~8 Hz staggered (fly body excluded!)
     private var captureLeftNext = true
 
     init(device: MTLDevice, scene: SCNScene) {
@@ -1169,10 +1221,14 @@ final class WorldEyeCapture {
             lastCaptureTime = now
             let time = CACurrentMediaTime()
             if let lt = leftTex {
-                leftLuminance = renderEye(camera: leftCamera, into: lt, at: time)
+                let (lum, img) = renderEye(camera: leftCamera, into: lt, at: time)
+                leftLuminance = lum
+                leftImage = img
             }
             if let rt = rightTex {
-                rightLuminance = renderEye(camera: rightCamera, into: rt, at: time)
+                let (lum, img) = renderEye(camera: rightCamera, into: rt, at: time)
+                rightLuminance = lum
+                rightImage = img
             }
             framesCaptured &+= 1
         } else if now - lastCaptureTime >= minInterval {
@@ -1180,9 +1236,13 @@ final class WorldEyeCapture {
             lastCaptureTime = now
             let time = CACurrentMediaTime()
             if captureLeftNext, let lt = leftTex {
-                leftLuminance = renderEye(camera: leftCamera, into: lt, at: time)
+                let (lum, img) = renderEye(camera: leftCamera, into: lt, at: time)
+                leftLuminance = lum
+                leftImage = img
             } else if let rt = rightTex {
-                rightLuminance = renderEye(camera: rightCamera, into: rt, at: time)
+                let (lum, img) = renderEye(camera: rightCamera, into: rt, at: time)
+                rightLuminance = lum
+                rightImage = img
             }
             captureLeftNext.toggle()
             framesCaptured &+= 1
@@ -1192,11 +1252,11 @@ final class WorldEyeCapture {
 
     private func renderEye(camera: SCNNode,
                            into tex: MTLTexture,
-                           at time: CFTimeInterval) -> Float {
+                           at time: CFTimeInterval) -> (Float, UIImage?) {
         renderer.pointOfView = camera
         let size = CGSize(width: width, height: height)
         let img = renderer.snapshot(atTime: time, with: size, antialiasingMode: .none)
-        guard let cg = img.cgImage else { return 0 }
+        guard let cg = img.cgImage else { return (0, nil) }
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         let ok = rgbaBuf.withUnsafeMutableBytes { raw -> Bool in
             guard let base = raw.baseAddress,
@@ -1211,7 +1271,7 @@ final class WorldEyeCapture {
             ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
             return true
         }
-        guard ok else { return 0 }
+        guard ok else { return (0, img) }
 
         var sum: Int = 0
         let count = width * height
@@ -1231,7 +1291,7 @@ final class WorldEyeCapture {
                             bytesPerRow: width)
             }
         }
-        return Float(sum) / Float(count) / 255.0
+        return (Float(sum) / Float(count) / 255.0, img)
     }
 }
 
@@ -1367,15 +1427,17 @@ struct WorldScreen: View {
                 // The two flanking cameras, floating over the scene — each
                 // confined to its own half of the gap between the bars.
                 if showPanes {
-                    DraggablePane(offset: $leftOffset, title: "left eye",
+                    DraggablePane(offset: $leftOffset, title: "LEFT EYE",
                                   band: band(geo.size), side: -1) {
-                        SideSceneView(scene: model.world.scene,
-                                      pointOfView: model.rig.left)
+                        FlyEyeWorldCard(title: "LEFT EYE",
+                                        image: model.leftEyeImage,
+                                        drive: model.leftEyeDrive)
                     }
-                    DraggablePane(offset: $rightOffset, title: "right eye",
+                    DraggablePane(offset: $rightOffset, title: "RIGHT EYE",
                                   band: band(geo.size), side: 1) {
-                        SideSceneView(scene: model.world.scene,
-                                      pointOfView: model.rig.right)
+                        FlyEyeWorldCard(title: "RIGHT EYE",
+                                        image: model.rightEyeImage,
+                                        drive: model.rightEyeDrive)
                     }
                 }
             }
@@ -1510,6 +1572,61 @@ struct WorldMainView: UIViewRepresentable {
 
 // MARK: - Floating panes
 
+/// Unified eye card matching the Brain screen's `FLY EYE` preview UI:
+/// displays the shared `WorldEyeCapture` image (with the fly's own mesh hidden)
+/// beneath the same `OmmatidiaOverlay` and `DriveMeter` from `CameraPreview.swift`.
+struct FlyEyeWorldCard: View {
+    let title: String
+    let image: UIImage?
+    let drive: Double
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ZStack {
+                Color.black.opacity(0.88)
+                if let ui = image {
+                    Image(uiImage: ui)
+                        .resizable()
+                        .interpolation(.high)
+                        .scaledToFill()
+                } else {
+                    ProgressView()
+                        .tint(.white.opacity(0.6))
+                        .scaleEffect(0.75)
+                }
+                OmmatidiaOverlay()
+                    .allowsHitTesting(false)
+            }
+            .frame(width: 134, height: 84)
+            .clipped()
+
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(image != nil ? Color.green : Color.orange)
+                        .frame(width: 5, height: 5)
+                    Text(image != nil ? title : "waiting…")
+                        .font(.system(size: 8, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.9))
+                    Spacer()
+                    Text(String(format: "%.2f", drive))
+                        .font(.system(size: 7.5, design: .monospaced))
+                        .foregroundStyle(.white.opacity(0.65))
+                }
+                DriveMeter(value: Float(drive), maximum: 1.0)
+                    .frame(height: 3.5)
+                Text("photoreceptor drive")
+                    .font(.system(size: 7))
+                    .foregroundStyle(.white.opacity(0.45))
+            }
+            .padding(.horizontal, 7)
+            .padding(.vertical, 5)
+            .frame(width: 134, height: 34)
+            .background(Color.black.opacity(0.78))
+        }
+    }
+}
+
 struct DraggablePane<Content: View>: View {
     @Binding var offset: CGSize
     let title: String
@@ -1532,32 +1649,14 @@ struct DraggablePane<Content: View>: View {
     private func clamp(_ o: CGSize) -> CGSize { band.clamp(o, side: side) }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack(spacing: 4) {
-                Image(systemName: "video.fill")
-                    .font(.system(size: 8))
-                Text(title)
-                    .font(.system(size: 9, weight: .semibold,
-                                  design: .monospaced))
-                Spacer()
-                Image(systemName: "hand.draw")
-                    .font(.system(size: 8))
-            }
-            .foregroundStyle(.secondary)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 4)
-            .background(.ultraThinMaterial)
-
-            content
-                .frame(minWidth: 0, maxWidth: .infinity,
-                       minHeight: 0, maxHeight: .infinity)
-        }
-        .frame(width: 134, height: 106)
-        .clipShape(RoundedRectangle(cornerRadius: 12))
-        .overlay(RoundedRectangle(cornerRadius: 12)
-            .stroke(Color.white.opacity(0.25), lineWidth: 1))
-        .shadow(color: .black.opacity(0.3), radius: 10, y: 4)
-        .offset(offset)
+        content
+            .frame(width: 134, height: 118)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(RoundedRectangle(cornerRadius: 14, style: .continuous)
+                .stroke(Color.white.opacity(0.22), lineWidth: 1))
+            .shadow(color: .black.opacity(0.38), radius: 10, y: 4)
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .offset(offset)
         .gesture(
             DragGesture()
                 .onChanged { g in
@@ -1599,22 +1698,24 @@ struct WorldHUD: View {
                     Circle()
                         .fill(model.running ? Color.green : Color.secondary)
                         .frame(width: 7, height: 7)
-                    Text(model.controlMode == .dnOctopus
-                         ? "DN · \(model.dnStateLabel) · \(BuildStamp.short)"
-                         : String(format: "%d/6 ขา · %.2f× · %@",
-                                  model.live.feetDown, model.live.realtime,
-                                  BuildStamp.short))
+                    Text("\(model.dnStateLabel) · \(BuildStamp.short)")
                         .font(.system(size: 11, weight: .semibold))
+                        .monospacedDigit()
                         .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
                     Image(systemName: expanded ? "chevron.up" : "chevron.down")
                         .font(.system(size: 9, weight: .bold))
                         .foregroundStyle(.secondary)
                 }
-                .padding(.vertical, 2)
+                .padding(.vertical, 3)
+                .padding(.horizontal, 2)
+                .frame(width: expanded ? nil : 216, alignment: .leading)
                 .foregroundStyle(.primary)
-                .contentShape(Rectangle())
+                .contentShape(Capsule())
             }
             .buttonStyle(.plain)
+            .contentShape(Capsule())
 
             if expanded {
             VStack(alignment: .leading, spacing: 2) {
@@ -1739,7 +1840,7 @@ struct WorldTransport: View {
 
     var body: some View {
         VStack(spacing: 8) {
-            // Row 1: playback + time + speed + 100%/DN mode switch (all single-line)
+            // Row 1: playback + time + speed
             HStack(spacing: 10) {
                 Button { model.running.toggle() } label: {
                     Image(systemName: model.running ? "pause.fill" : "play.fill")
@@ -1750,36 +1851,26 @@ struct WorldTransport: View {
 
                 Text(String(format: "%.1f s", model.simulatedSeconds))
                     .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
                     .lineLimit(1)
                     .fixedSize()
 
                 Text(String(format: "%.2f×", model.live.realtime))
                     .font(.system(size: 11, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
                     .fixedSize()
 
                 Spacer(minLength: 4)
-
-                Button { model.toggleControlMode() } label: {
-                    Text(model.controlMode == .dnOctopus ? "โหมด DN" : "คุม 100%")
-                        .font(.system(size: 11, weight: .semibold))
-                        .lineLimit(1)
-                        .padding(.horizontal, 4)
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(model.controlMode == .dnOctopus ? .indigo : .secondary)
-                .controlSize(.small)
-                .fixedSize()
             }
 
-            // Row 2: equal-width world actions (never wrap vertically)
-            HStack(spacing: 6) {
+            // Row 2: environment stimuli only (fly decides walking / grooming / flight on its own)
+            HStack(spacing: 8) {
                 Button { model.dropFood() } label: {
                     Label("วางอาหาร", systemImage: "leaf.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 2)
                 }
@@ -1788,26 +1879,12 @@ struct WorldTransport: View {
 
                 Button { model.throwObject() } label: {
                     Label("โยนวัตถุ", systemImage: "circle.fill")
-                        .font(.system(size: 11, weight: .semibold))
+                        .font(.system(size: 12, weight: .semibold))
                         .lineLimit(1)
-                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 2)
                 }
                 .buttonStyle(.bordered)
-                .controlSize(.small)
-
-                Button { model.toggleFlight() } label: {
-                    Label(model.dnFlying ? "ลงจอด" : "บินขึ้น",
-                          systemImage: model.dnFlying ? "arrow.down.circle.fill" : "paperplane.fill")
-                        .font(.system(size: 11, weight: .semibold))
-                        .lineLimit(1)
-                        .minimumScaleFactor(0.8)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 2)
-                }
-                .buttonStyle(.bordered)
-                .tint(model.dnFlying ? .orange : .indigo)
                 .controlSize(.small)
             }
         }
