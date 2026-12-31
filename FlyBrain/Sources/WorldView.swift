@@ -1088,7 +1088,7 @@ final class WorldModel: ObservableObject {
         }
 
         var bodyPosByName: [String: Vec3] = [:]
-        for b in 0..<min(dyn.nBody, dyn.asset.bodies.count) {
+        for b in 0..<min(nBody, dyn.asset.bodies.count) {
             bodyPosByName[dyn.asset.bodies[b].name] = restPos[b]
         }
 
@@ -1116,7 +1116,7 @@ final class WorldModel: ObservableObject {
                 ?? tarsusPos
 
             // Of the coxa's hinges, the one closest to vertical swings the leg fore and aft.
-            let coxaJoints = (0..<dyn.nj).filter {
+            let coxaJoints = (0..<nAxis).filter {
                 let b = dyn.jointBody[$0]
                 return b >= 0 && b < dyn.asset.bodies.count && dyn.asset.bodies[b].name == "coxa_\(id)"
             }
@@ -1149,7 +1149,7 @@ final class WorldModel: ObservableObject {
 
         // Exact GFly mirror rule across the body's midplane (y -> -y).
         dnMirrorSign.removeAll(keepingCapacity: true)
-        for j in 0..<dyn.nj {
+        for j in 0..<min(nj, restAxis.count) {
             let name = dyn.jointName[j]
             guard name.hasSuffix("_left") else { continue }
             let rName = String(name.dropLast(5)) + "_right"

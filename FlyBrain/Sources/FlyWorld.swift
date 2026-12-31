@@ -324,7 +324,7 @@ final class FlyWorld: @unchecked Sendable {
             partOf.append(geom.part ?? nodes.count - 1)
         }
 
-        FlyWorld.dress(scene: scene, floorZ: floorZ)
+        self.roomObstacles = FlyWorld.dress(scene: scene, floorZ: floorZ)
         FlyWorld.markOdor(in: scene, at: odorField.source, z: floorZ)
         apply(frame: 0)
     }
@@ -425,7 +425,7 @@ final class FlyWorld: @unchecked Sendable {
     /// screen at some angles and the background fills it at others, so the
     /// screen swaps between grey and white and the ground stops reading as
     /// ground. That is the other thing IMG_2715's screenshot was asked about.
-    private static func dress(scene: SCNScene, floorZ: Float) {
+    private static func dress(scene: SCNScene, floorZ: Float) -> [RoomObstacle] {
         // Use SCNPlane (native XY plane, +Z normal) instead of SCNFloor (which
         // defaults to Y-up and stood up vertically like a grey wall cutting the
         // fly and the world in half). Sit 0.001 below the grid to prevent z-fighting.
@@ -469,7 +469,7 @@ final class FlyWorld: @unchecked Sendable {
 
         scene.background.contents = UIColor(red: 0.965, green: 0.957,
                                             blue: 0.949, alpha: 1)
-        self.roomObstacles = FlyWorld.dressTerrariumRim(in: scene, z: floorZ)
+        return FlyWorld.dressTerrariumRim(in: scene, z: floorZ)
     }
 
     /// Lightweight perimeter landmarks (moss tufts, pebbles, glass dome ring)
