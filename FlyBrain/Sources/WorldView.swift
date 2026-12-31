@@ -430,9 +430,12 @@ final class WorldModel: ObservableObject {
     @Published private(set) var rightEyeImage: UIImage?
     @Published private(set) var leftEyeDrive: Double = 0
     @Published private(set) var rightEyeDrive: Double = 0
-    /// Set once the DN driver has been lifted out of the resting body pose
-    /// (see `render()`'s one-time bring-up).
-    private var dnRestInitDone = false
+    /// Set once `dnPos` / `dnBaseZ` / `dnYaw` have been lifted out of the
+    /// resting body pose (see `initDNPoseIfNeeded()`).
+    private var dnPoseInitialized = false
+    /// Set once the eye-camera category bitmasks have been applied
+    /// (see `render()`).
+    private var worldMasksApplied = false
 
     // MARK: - Live pose tuning (the debug sheet)
     /// Stance fraction of the stride (0.35...0.75). Default matches the
@@ -593,6 +596,25 @@ final class WorldModel: ObservableObject {
         self.distance = v.home
         world.scene.rootNode.addChildNode(rig.root)
         world.apply(live: live)
+        // Stand the DN driver up from the resting body pose before the first
+        // display-link tick, so an early frame never reads (0, 0, 0).
+        initDNPoseIfNeeded()
+        ensureDNLegCache()
+    }
+
+    /// One-time bring-up of the DN driver: position, base height, and the
+    /// Z-up yaw lifted out of the resting body pose. Uses the FlyDynamics
+    /// Quat layout ((w, x, y, z) stored in (.x, .y, .z, .w)).
+    private func initDNPoseIfNeeded() {
+        guard !dnPoseInitialized else { return }
+        dnPoseInitialized = true
+        let dyn = live.dynamics
+        dnPos = SIMD3<Double>(dyn.rootPos.x, dyn.rootPos.y, dyn.rootPos.z)
+        dnBaseZ = dyn.rootPos.z
+        let initQ = dyn.rootQuat
+        // FlyDynamics stores Quat as SIMD4(w, x, y, z) -> (.x, .y, .z, .w)
+        dnYaw = atan2(2.0 * (initQ.x * initQ.w + initQ.y * initQ.z),
+                      1.0 - 2.0 * (initQ.z * initQ.z + initQ.w * initQ.w))
     }
 
     // No `deinit { stop() }`: a CADisplayLink retains its target, so a display
@@ -847,6 +869,8 @@ final class WorldModel: ObservableObject {
     /// running. Implements differential turning tripod gait, standing fidget,
     /// anterior grooming (front-leg rubbing), and looming-escape takeoff/flight.
     private func stepDNMode(dt: Double) {
+        initDNPoseIfNeeded()
+        ensureDNLegCache()
         dnAnimClock += dt
         let nowLumL = eyeCapture?.leftLuminance ?? prevEyeLumL
         let nowLumR = eyeCapture?.rightLuminance ?? prevEyeLumR
@@ -860,7 +884,8 @@ final class WorldModel: ObservableObject {
         // (`loomingStart` is 0 until the first throw; CFAbsoluteTimeGetCurrent()
         // is nowhere near 0.)
         if loomingStart > 0 {
-            let elapsed = CFAbsoluteTimeGetCurrent() - loomingStart
+            let tStart = loomingStart
+            let elapsed = CFAbsoluteTimeGetCurrent() - tStart
             if elapsed < loomingDuration && dnEvadeTimer <= 0 {
                 dnEvadeTimer = 1.45
                 dnEvadeTurn = (dL < dR) ? -1.0 : 1.0
@@ -1014,22 +1039,26 @@ final class WorldModel: ObservableObject {
         dnJointsReady = true
         let dyn = live.dynamics
 
-        // Index joints by name and flag wing/haltere joints (which snap without easing).
+        // Index joints by name and flag wing/haltere joints (which snap without
+        // easing). Every loop below is clamped against the array it actually
+        // reads, so a short/absent names array can never run past its end.
+        let jointNameCount = min(dyn.nj, dyn.jointName.count)
         dnJointIndexByName.removeAll(keepingCapacity: true)
-        dnJointIsWing = Array(repeating: false, count: dyn.nj)
-        for i in 0..<dyn.nj {
+        dnJointIsWing = Array(repeating: false, count: max(0, dyn.nj))
+        for i in 0..<jointNameCount {
             let name = dyn.jointName[i]
             dnJointIndexByName[name] = i
             dnJointIsWing[i] = name.hasPrefix("wing_") || name.hasPrefix("haltere")
         }
 
         // Rest-pose FK in the fly's own frame (x forward, y left, z up) — matches flyRig.ts.
+        let bodyCount = min(dyn.nBody, min(dyn.parent.count, min(dyn.bodyPos.count, dyn.bodyQuat.count)))
         var restPos = Array(repeating: Vec3.zero, count: dyn.nBody)
         var restRot = Array(repeating: Mat3.identity, count: dyn.nBody)
-        for b in 0..<dyn.nBody {
+        for b in 0..<bodyCount {
             let localR = quatToMat(dyn.bodyQuat[b])
             let p = dyn.parent[b]
-            if p >= 0 && p < dyn.nBody {
+            if p >= 0 && p < bodyCount {
                 restPos[b] = restPos[p] + restRot[p] * dyn.bodyPos[b]
                 restRot[b] = restRot[p] * localR
             } else {
@@ -1037,10 +1066,11 @@ final class WorldModel: ObservableObject {
                 restRot[b] = Mat3.identity
             }
         }
+        let axisJointCount = min(dyn.nj, min(dyn.jointBody.count, dyn.axis.count))
         var restAxis = Array(repeating: Vec3(0, 0, 1), count: dyn.nj)
-        for j in 0..<dyn.nj {
+        for j in 0..<axisJointCount {
             let b = dyn.jointBody[j]
-            if b >= 0 && b < dyn.nBody {
+            if b >= 0 && b < bodyCount {
                 let a = restRot[b] * dyn.axis[j]
                 let len = a.length
                 restAxis[j] = len > 1e-12 ? (a / len) : Vec3(0, 0, 1)
@@ -1048,7 +1078,7 @@ final class WorldModel: ObservableObject {
         }
 
         var bodyPosByName: [String: Vec3] = [:]
-        for b in 0..<min(dyn.nBody, dyn.asset.bodies.count) {
+        for b in 0..<min(bodyCount, dyn.asset.bodies.count) {
             bodyPosByName[dyn.asset.bodies[b].name] = restPos[b]
         }
 
@@ -1076,7 +1106,7 @@ final class WorldModel: ObservableObject {
                 ?? tarsusPos
 
             // Of the coxa's hinges, the one closest to vertical swings the leg fore and aft.
-            let coxaJoints = (0..<dyn.nj).filter {
+            let coxaJoints = (0..<axisJointCount).filter {
                 let b = dyn.jointBody[$0]
                 return b >= 0 && b < dyn.asset.bodies.count && dyn.asset.bodies[b].name == "coxa_\(id)"
             }
@@ -1109,7 +1139,7 @@ final class WorldModel: ObservableObject {
 
         // Exact GFly mirror rule across the body's midplane (y -> -y).
         dnMirrorSign.removeAll(keepingCapacity: true)
-        for j in 0..<dyn.nj {
+        for j in 0..<min(jointNameCount, restAxis.count) {
             let name = dyn.jointName[j]
             guard name.hasSuffix("_left") else { continue }
             let rName = String(name.dropLast(5)) + "_right"
@@ -1144,6 +1174,8 @@ final class WorldModel: ObservableObject {
     /// - Flight leg tuck, standing fidget, and anterior foreleg grooming
     /// - Wings/halteres snap; every other joint eases (`min(1, dt * 22)`)
     private func applyDNTripodPose(dt: Double, grooming: Bool, feeding: Bool) {
+        initDNPoseIfNeeded()
+        ensureDNLegCache()
         let dyn = live.dynamics
         let clampedDt = min(0.1, max(0.0, dt))
         let flying = dnFlying || dnFlightAlt > 0.025
@@ -1274,7 +1306,8 @@ final class WorldModel: ObservableObject {
         let ease = min(1.0, clampedDt * 22.0)
         for i in 0..<min(dyn.nj, dyn.q.count) {
             let want = dnJointTargets[i] ?? 0.0
-            let next = dnJointIsWing[i] ? want : (dyn.q[i] + (want - dyn.q[i]) * ease)
+            let isWing = i < dnJointIsWing.count ? dnJointIsWing[i] : false
+            let next = isWing ? want : (dyn.q[i] + (want - dyn.q[i]) * ease)
             let lo = i < dyn.lo.count ? dyn.lo[i] : -Double.pi
             let hi = i < dyn.hi.count ? dyn.hi[i] : Double.pi
             dyn.q[i] = max(lo, min(hi, next))
@@ -1359,28 +1392,20 @@ final class WorldModel: ObservableObject {
     }
 
     func render() {
-        // One-time bring-up: hide the fly's own mesh from its eye cameras
-        // (world = 0x1, fly = 0x2, main camera = 0x3, eye cameras = 0x1) and
-        // lift the DN driver — position, base height, Z-up yaw — out of the
-        // resting body pose, so booting straight into DN mode starts where the
-        // animal was stood up instead of at the origin. Re-syncing after
-        // switching back from 100% is `toggleControlMode()`'s job.
-        if !dnRestInitDone {
-            dnRestInitDone = true
+        // Hide the fly's own 51k-tri mesh from its eye cameras (world = 0x1,
+        // fly = 0x2, main camera = 0x3, eye cameras = 0x1) — once, before
+        // either mode renders. Then stand the DN driver up (no-op once done).
+        if !worldMasksApplied {
+            worldMasksApplied = true
             for n in world.nodes {
                 n.categoryBitMask = 0x2
             }
             rig.main.camera?.categoryBitMask = 0x3
             rig.left.camera?.categoryBitMask = 0x1
             rig.right.camera?.categoryBitMask = 0x1
-            dnPos = SIMD3<Double>(live.dynamics.rootPos.x, live.dynamics.rootPos.y, live.dynamics.rootPos.z)
-            dnBaseZ = live.dynamics.rootPos.z
-            let initQ = live.dynamics.rootQuat
-            // FlyDynamics stores Quat as SIMD4(w, x, y, z) -> (.x, .y, .z, .w)
-            dnYaw = atan2(2.0 * (initQ.x * initQ.w + initQ.y * initQ.z),
-                          1.0 - 2.0 * (initQ.z * initQ.z + initQ.w * initQ.w))
-            ensureDNLegCache()
         }
+        initDNPoseIfNeeded()
+        ensureDNLegCache()
 
         if controlMode == .fullPhysics {
             if let animal = world.scene.rootNode.childNode(withName: "animal", recursively: false) {
