@@ -430,12 +430,6 @@ final class WorldModel: ObservableObject {
     @Published private(set) var rightEyeImage: UIImage?
     @Published private(set) var leftEyeDrive: Double = 0
     @Published private(set) var rightEyeDrive: Double = 0
-    /// Set once `dnPos` / `dnBaseZ` / `dnYaw` have been lifted out of the
-    /// resting body pose (see `initDNPoseIfNeeded()`).
-    private var dnPoseInitialized = false
-    /// Set once the eye-camera category bitmasks have been applied
-    /// (see `render()`).
-    private var worldMasksApplied = false
 
     // MARK: - Live pose tuning (the debug sheet)
     /// Stance fraction of the stride (0.35...0.75). Default matches the
@@ -522,17 +516,12 @@ final class WorldModel: ObservableObject {
         }
     }
 
-    private var dnAutoFlightTimer: Double = 0
     private var dnPos = SIMD3<Double>(0, 0, 0)
     private var dnYaw: Double = 0
     private var prevEyeLumL: Float = 0.5
     private var prevEyeLumR: Float = 0.5
-    private var dnEvadeTimer: Double = 0
-    private var dnEvadeTurn: Double = 0
     private var dnGaitPhase: Double = 0
     private var dnAnimClock: Double = 0
-    private var dnGroomTimer: Double = 0
-    private var dnAtFoodTimer: Double = 0
     private var dnFlightAlt: Double = 0
     private var dnTargetAlt: Double = 0
     private var dnSpeed: Double = 0
@@ -560,6 +549,26 @@ final class WorldModel: ObservableObject {
     private var dnJointTargets: [Int: Double] = [:]
     private var dnJointIsWing: [Bool] = []
     private var dnJointsReady = false
+    private var dnPoseInitialized = false
+    private var worldMasksApplied = false
+    // Brain-driven closed-loop motor pool EMA baselines (zero hardcoded behavior timers)
+    private var dnLeftLegRate: Double = 0
+    private var dnRightLegRate: Double = 0
+    private var dnFrontLegRate: Double = 0
+    private var dnMidRearLegRate: Double = 0
+    private var dnWingPowerRate: Double = 0
+    private var dnWingSteerDiff: Double = 0
+    private var dnDescRate: Double = 0
+    private var dnBaseLeftLeg: Double = 0
+    private var dnBaseRightLeg: Double = 0
+    private var dnBaseWingPower: Double = 0
+    private var dnBaseInitialized = false
+    private var dnBrainUpdates: Int = 0
+    private var dnLeftPools: [String] = []
+    private var dnRightPools: [String] = []
+    private var dnFrontPools: [String] = []
+    private var dnMidRearPools: [String] = []
+    private var dnPoolsIndexed = false
 
 
     /// The body's rotation as the halteres report it, degrees per second, body
@@ -596,15 +605,11 @@ final class WorldModel: ObservableObject {
         self.distance = v.home
         world.scene.rootNode.addChildNode(rig.root)
         world.apply(live: live)
-        // Stand the DN driver up from the resting body pose before the first
-        // display-link tick, so an early frame never reads (0, 0, 0).
+        // Initialize DN pose + joint cache before the first display-link tick.
         initDNPoseIfNeeded()
         ensureDNLegCache()
     }
 
-    /// One-time bring-up of the DN driver: position, base height, and the
-    /// Z-up yaw lifted out of the resting body pose. Uses the FlyDynamics
-    /// Quat layout ((w, x, y, z) stored in (.x, .y, .z, .w)).
     private func initDNPoseIfNeeded() {
         guard !dnPoseInitialized else { return }
         dnPoseInitialized = true
@@ -694,26 +699,48 @@ final class WorldModel: ObservableObject {
         // long frame (a rotation, a background app coming back) cannot turn into
         // a hundred-step catch-up that stalls the next one.
         if eyeCapture == nil {
-            eyeCapture = WorldEyeCapture(device: engine.device, scene: world.scene)
+            eyeCapture = WorldEyeCapture(device: engine.device, world: world)
         }
         let nowWall = CFAbsoluteTimeGetCurrent()
+        let foodPosF = SIMD3<Float>(Float(world.odorField.source.x),
+                                    Float(world.odorField.source.y),
+                                    Float(world.odorField.source.z))
+        let loomPosF: SIMD3<Float>? = (loomingNode?.isHidden == false)
+            ? loomingNode.map { SIMD3<Float>($0.position.x, $0.position.y, $0.position.z) }
+            : nil
         let (leftEyeTex, rightEyeTex) = eyeCapture?.captureIfNeeded(
-            leftCamera: rig.left, rightCamera: rig.right, now: nowWall) ?? (nil, nil)
+            leftCamera: rig.left,
+            rightCamera: rig.right,
+            foodPos: foodPosF,
+            loomPos: loomPosF,
+            now: nowWall) ?? (nil, nil)
         if let ec = eyeCapture, ec.framesCaptured > 0 {
             if leftEyeImage !== ec.leftImage { leftEyeImage = ec.leftImage }
             if rightEyeImage !== ec.rightImage { rightEyeImage = ec.rightImage }
             leftEyeDrive = Double(ec.leftLuminance)
             rightEyeDrive = Double(ec.rightLuminance)
-            eyeVisionLine = String(format: "eyes seeing world · L %.2f R %.2f (%d frames)",
+            eyeVisionLine = String(format: "raycast eyes · L %.2f R %.2f (%d)",
                                    ec.leftLuminance, ec.rightLuminance, ec.framesCaptured)
         }
-        // Throttle synchronous Metal brain pump to ~20 Hz so the 3D fly stays silky 60 FPS.
+        // Push real world senses into the connectome & read real motor pool firing rates.
         let nowPump = CFAbsoluteTimeGetCurrent()
         if nowPump - lastCordPumpTime >= 0.050 {
             lastCordPumpTime = nowPump
+            if let sim = engine.simulation {
+                indexDNPoolsIfNeeded(sim: sim, groups: engine.groupNames)
+                // Sensors -> Brain
+                sim.setGroupDrive("descending", 2.5)
+                sim.setGroupDrive("sensory_olfactory", Float(odorDrive))
+                let yawRate = Float(dnTurnRate)
+                sim.setGroupDrive("sensory_haltere_left", max(0, 1.0 + yawRate * 0.5))
+                sim.setGroupDrive("sensory_haltere_right", max(0, 1.0 - yawRate * 0.5))
+            }
             let affordable = Int((wallSeconds * 1000.0 * 1.2).rounded(.up))
             engine.pump(count: min(cordStepsPerFrame, max(1, affordable)),
                         leftEye: leftEyeTex, rightEye: rightEyeTex)
+            if let sim = engine.simulation {
+                readDNMotorPools(sim: sim)
+            }
         }
 
         // Adapt on what the connectome actually managed over the last window, so
@@ -837,7 +864,6 @@ final class WorldModel: ObservableObject {
             dnBaseZ = live.dynamics.rootPos.z
             let q = live.dynamics.rootQuat
             dnYaw = atan2(2.0 * (q.x * q.w + q.y * q.z), 1.0 - 2.0 * (q.z * q.z + q.w * q.w))
-            dnEvadeTimer = 0
             ensureDNLegCache()
             controlMode = .dnOctopus
             worldActionLine = "DN mode — high-level brain intent (60 FPS)"
@@ -856,11 +882,9 @@ final class WorldModel: ObservableObject {
         if dnFlying || dnTargetAlt > 0.01 {
             dnFlying = false
             dnTargetAlt = 0.0
-            dnEvadeTimer = 0.0
         } else {
             dnFlying = true
             dnTargetAlt = 0.38
-            dnGroomTimer = 0.0
         }
     }
 
@@ -868,124 +892,115 @@ final class WorldModel: ObservableObject {
     /// keeping the real connectome, real 3D compound eyes, and real odor plume
     /// running. Implements differential turning tripod gait, standing fidget,
     /// anterior grooming (front-leg rubbing), and looming-escape takeoff/flight.
+    private func indexDNPoolsIfNeeded(sim: SimulationEngine, groups: [String]) {
+        guard !dnPoolsIndexed else { return }
+        dnPoolsIndexed = true
+        dnLeftPools = groups.filter { $0.hasPrefix("pool:") && $0.contains("_left:") }
+        dnRightPools = groups.filter { $0.hasPrefix("pool:") && $0.contains("_right:") }
+        dnFrontPools = groups.filter { $0.hasPrefix("pool:T1_") }
+        dnMidRearPools = groups.filter { $0.hasPrefix("pool:T2_") || $0.hasPrefix("pool:T3_") }
+    }
+
+    private func readDNMotorPools(sim: SimulationEngine) {
+        func avg(_ names: [String]) -> Double {
+            guard !names.isEmpty else { return 0 }
+            var s = 0.0
+            for n in names { s += Double(sim.groupRate(n)) }
+            return s / Double(names.count)
+        }
+        dnLeftLegRate = avg(dnLeftPools)
+        dnRightLegRate = avg(dnRightPools)
+        dnFrontLegRate = avg(dnFrontPools)
+        dnMidRearLegRate = avg(dnMidRearPools)
+        let wpL = Double(sim.groupRate("motor_wing_power_left"))
+        let wpR = Double(sim.groupRate("motor_wing_power_right"))
+        let wsL = Double(sim.groupRate("motor_wing_steering_left"))
+        let wsR = Double(sim.groupRate("motor_wing_steering_right"))
+        dnWingPowerRate = (wpL + wpR) * 0.5
+        dnWingSteerDiff = wsL - wsR
+        dnDescRate = Double(sim.groupRate("descending"))
+
+        if !dnBaseInitialized && dnBrainUpdates >= 3 {
+            dnBaseLeftLeg = dnLeftLegRate
+            dnBaseRightLeg = dnRightLegRate
+            dnBaseWingPower = dnWingPowerRate
+            dnBaseInitialized = true
+        } else if dnBaseInitialized {
+            // Very slow adaptation so sustained brain bursts clearly drive movement.
+            let a = 0.008
+            dnBaseLeftLeg += (dnLeftLegRate - dnBaseLeftLeg) * a
+            dnBaseRightLeg += (dnRightLegRate - dnBaseRightLeg) * a
+            dnBaseWingPower += (dnWingPowerRate - dnBaseWingPower) * a
+        }
+        dnBrainUpdates &+= 1
+        cordLine = String(format: "DN brain %d · desc %.1f Hz · L %.1f R %.1f · wing %.1f",
+                          dnBrainUpdates, dnDescRate, dnLeftLegRate, dnRightLegRate, dnWingPowerRate)
+    }
+
+    /// Brain-driven locomotion: reads real connectome motor pool firing rates
+    /// (left/right legs, front vs mid/rear legs, wing power/steering) with NO
+    /// hardcoded evade timer, NO fixed feeding/grooming cycle, and NO scripted turn.
     private func stepDNMode(dt: Double) {
         initDNPoseIfNeeded()
         ensureDNLegCache()
         dnAnimClock += dt
+
+        // Read genuine left/right retinal luminance deltas from the raycast eyes.
         let nowLumL = eyeCapture?.leftLuminance ?? prevEyeLumL
         let nowLumR = eyeCapture?.rightLuminance ?? prevEyeLumR
-        let dL = nowLumL - prevEyeLumL
-        let dR = nowLumR - prevEyeLumR
+        let dL = Double(nowLumL - prevEyeLumL)
+        let dR = Double(nowLumR - prevEyeLumR)
         prevEyeLumL = nowLumL
         prevEyeLumR = nowLumR
 
-        // Escape flight triggers ONLY from a real thrown object (`loomingStart`),
-        // never from floor moss/pebble brightness shifts as the fly turns past them.
-        // (`loomingStart` is 0 until the first throw; CFAbsoluteTimeGetCurrent()
-        // is nowhere near 0.)
-        if loomingStart > 0 {
-            let tStart = loomingStart
-            let elapsed = CFAbsoluteTimeGetCurrent() - tStart
-            if elapsed < loomingDuration && dnEvadeTimer <= 0 {
-                dnEvadeTimer = 1.45
-                dnEvadeTurn = (dL < dR) ? -1.0 : 1.0
-                dnFlying = true
-                dnTargetAlt = 0.42
-                dnGroomTimer = 0.0
-                dnAtFoodTimer = 0.0
-            }
-        }
+        // Delta motor drive relative to the connectome's own firing baseline.
+        let dLegL = dnBaseInitialized ? (dnLeftLegRate - dnBaseLeftLeg) : 0.0
+        let dLegR = dnBaseInitialized ? (dnRightLegRate - dnBaseRightLeg) : 0.0
+        let legSum = (dLegL + dLegR) * 0.5
+        let legDiff = dLegR - dLegL
+        let wingDelta = dnBaseInitialized ? (dnWingPowerRate - dnBaseWingPower) : 0.0
 
-        // Real neural arousal from connectome firing rate (clamped 0...1)
-        let spk = Double(engine?.stats.spikesPerSecond ?? 0)
-        let arousal = min(1.0, max(0.0, spk / 400_000.0))
+        // Speed & turning emerge from the brain's real L/R motor pool balance & wing pools.
+        // Manual flight toggle (`dnTargetAlt > 0` set directly by the user) still works.
+        let wingActive = dnFlying || (wingDelta > 2.2)
+        let speedScale = max(0.0, min(1.0, (legSum + 0.6) / 6.0))
+        let brainTurn = max(-2.4, min(2.4, (legDiff * 0.45) + (dnWingSteerDiff * 0.35)))
+        let eyeTurn = (dR - dL) * 4.0
 
-        var speed = 0.0
-        var turnRate = 0.0
+        var speed: Double
+        var turnRate: Double
         var grooming = false
         var feeding = false
 
-        if dnEvadeTimer > 0 {
-            dnEvadeTimer -= dt
-            dnStateLabel = dnFlightAlt > 0.04 ? "escape flight" : "evading takeoff"
-            speed = 0.42
-            turnRate = dnEvadeTurn * 2.4
-            if dnEvadeTimer <= 0 {
-                dnFlying = false
-                dnTargetAlt = 0.0
-            }
-        } else if dnFlying || dnFlightAlt > 0.015 {
-            dnStateLabel = dnTargetAlt > 0.01 ? "flying" : "landing"
-            let eyeBias = Double(nowLumR - nowLumL)
-            if odorDrive > 0.08 {
-                let toFood = world.odorField.source - dnPos
-                var err = atan2(toFood.y, toFood.x) - dnYaw
-                while err > .pi { err -= 2 * .pi }
-                while err < -.pi { err += 2 * .pi }
-                turnRate = max(-2.0, min(2.0, err * 1.8))
-            } else {
-                turnRate = max(-1.6, min(1.6, eyeBias * 1.5 + sin(dnAnimClock * 0.9) * 0.45))
-            }
-            speed = dnTargetAlt > 0.01 ? 0.30 : 0.14
-        } else if odorDrive > 0.08 {
-            let toFood = world.odorField.source - dnPos
-            let desiredYaw = atan2(toFood.y, toFood.x)
-            var err = desiredYaw - dnYaw
-            while err > .pi { err -= 2 * .pi }
-            while err < -.pi { err += 2 * .pi }
-            let dist = (toFood.x * toFood.x + toFood.y * toFood.y).squareRoot()
-            if dist < 0.14 {
-                if dnGroomTimer > 0 {
-                    dnGroomTimer -= dt
-                    dnStateLabel = "grooming (ถูขา)"
-                    grooming = true
-                } else {
-                    dnAtFoodTimer += dt
-                    if dnAtFoodTimer > 4.5 {
-                        dnGroomTimer = 2.0
-                        dnAtFoodTimer = 0.0
-                    }
-                    dnStateLabel = "feeding (ดมอาหาร)"
-                    feeding = true
-                }
-                speed = 0.0
-                turnRate = err * 0.9
-            } else {
-                dnAtFoodTimer = 0.0
-                dnStateLabel = "foraging → food"
-                speed = 0.16 + 0.10 * min(1.0, odorDrive)
-                turnRate = max(-2.4, min(2.4, err * 2.5))
-            }
-        } else if dnGroomTimer > 0 {
-            dnGroomTimer -= dt
-            dnStateLabel = "grooming (ถูขา)"
-            grooming = true
-            speed = 0.0
-            turnRate = 0.0
-        } else if arousal > 0.25 {
-            dnStateLabel = "exploring"
-            speed = 0.13 * max(0.55, arousal)
-            let eyeBias = Double(nowLumR - nowLumL)
-            turnRate = max(-1.6, min(1.6, eyeBias * 1.8 + sin(dnAnimClock * 0.7) * 0.35))
-            // Occasional spontaneous anterior grooming pause
-            if sin(dnAnimClock * 0.27) > 0.96 {
-                dnGroomTimer = 2.4
-            }
-            // Occasional autonomous short exploratory flight hop (no manual button needed)
-            dnAutoFlightTimer += dt
-            if dnAutoFlightTimer > 28.0 {
-                dnAutoFlightTimer = 0.0
-                dnEvadeTimer = 1.6
-                dnEvadeTurn = sin(dnAnimClock * 1.7) >= 0 ? 1.0 : -1.0
-                dnFlying = true
-                dnTargetAlt = 0.24
+        if wingActive {
+            dnStateLabel = dnFlying ? "flying (manual)" : "flying (brain wing pools)"
+            speed = max(0.18, 0.28 + speedScale * 0.25)
+            turnRate = max(-2.6, min(2.6, brainTurn + eyeTurn))
+            if !dnFlying {
+                // Continuous altitude driven by live wing power rate — no fixed timer!
+                dnTargetAlt = max(0.0, min(2.2, (wingDelta - 1.5) * 0.22))
             }
         } else {
-            dnStateLabel = "idle (fidget)"
-            speed = 0.0
-            turnRate = 0.0
-            if sin(dnAnimClock * 0.35) > 0.92 {
-                dnGroomTimer = 2.2
+            if !dnFlying { dnTargetAlt = 0.0 }
+            let frontBias = dnFrontLegRate - dnMidRearLegRate
+            if speedScale > 0.14 {
+                dnStateLabel = odorDrive > 0.08 ? "foraging (brain)" : "walking (brain)"
+                speed = 0.08 + speedScale * 0.32
+                turnRate = max(-2.5, min(2.5, brainTurn + eyeTurn))
+            } else if frontBias > 1.2 {
+                dnStateLabel = "grooming (brain T1)"
+                grooming = true
+                speed = 0.0
+                turnRate = brainTurn * 0.25
+            } else if odorDrive > 0.12 {
+                dnStateLabel = "feeding (odor)"
+                feeding = true
+                speed = 0.0
+                turnRate = brainTurn * 0.3
+            } else {
+                dnStateLabel = "resting (brain)"
+                speed = 0.0
+                turnRate = brainTurn * 0.2
             }
         }
 
@@ -1005,11 +1020,11 @@ final class WorldModel: ObservableObject {
             dnFlying = false; dnTargetAlt = 0.0
         case .forceFly:
             speed = 0.30; turnRate = 0.0; grooming = false; feeding = false
-            dnFlying = true; dnTargetAlt = 0.38
+            dnFlying = true; dnTargetAlt = 2.2
         }
 
-        // Smooth vertical flight / landing altitude
-        let altLerp = min(1.0, dt * (dnTargetAlt > dnFlightAlt ? 4.8 : 3.2))
+        // Smooth physical vertical lift/descent
+        let altLerp = min(1.0, dt * (dnTargetAlt > dnFlightAlt ? 4.2 : 2.8))
         dnFlightAlt += (dnTargetAlt - dnFlightAlt) * altLerp
         if dnFlightAlt < 0.004 && dnTargetAlt == 0 { dnFlightAlt = 0 }
 
@@ -1019,16 +1034,13 @@ final class WorldModel: ObservableObject {
         dnPos.x += cos(dnYaw) * speed * dt
         dnPos.y += sin(dnYaw) * speed * dt
 
-        // Keep strictly inside the enclosed room v4 (2.0 x 1.6 x 1.12 m units)
-        let maxX = 0.82
-        let maxY = 0.62
-        var hitWall = false
-        if dnPos.x > maxX { dnPos.x = maxX; hitWall = true }
-        if dnPos.x < -maxX { dnPos.x = -maxX; hitWall = true }
-        if dnPos.y > maxY { dnPos.y = maxY; hitWall = true }
-        if dnPos.y < -maxY { dnPos.y = -maxY; hitWall = true }
-        if hitWall {
-            dnYaw += .pi * 0.75 * dt
+        // Physical AABB collision against room walls, ceiling, and solid furniture.
+        var bodyPos3 = SIMD3<Double>(dnPos.x, dnPos.y, dnBaseZ + dnFlightAlt)
+        let hitObstacle = world.resolveCollision(pos: &bodyPos3, radius: 0.16)
+        dnPos.x = bodyPos3.x
+        dnPos.y = bodyPos3.y
+        if hitObstacle {
+            dnYaw += (legDiff >= 0 ? 1.0 : -1.0) * .pi * 0.55 * dt
         }
 
         applyDNTripodPose(dt: dt, grooming: grooming, feeding: feeding)
@@ -1039,26 +1051,24 @@ final class WorldModel: ObservableObject {
         dnJointsReady = true
         let dyn = live.dynamics
 
-        // Index joints by name and flag wing/haltere joints (which snap without
-        // easing). Every loop below is clamped against the array it actually
-        // reads, so a short/absent names array can never run past its end.
-        let jointNameCount = min(dyn.nj, dyn.jointName.count)
+        // Index joints by name and flag wing/haltere joints (which snap without easing).
+        let nj = min(dyn.nj, dyn.jointName.count)
         dnJointIndexByName.removeAll(keepingCapacity: true)
         dnJointIsWing = Array(repeating: false, count: max(0, dyn.nj))
-        for i in 0..<jointNameCount {
+        for i in 0..<nj {
             let name = dyn.jointName[i]
             dnJointIndexByName[name] = i
             dnJointIsWing[i] = name.hasPrefix("wing_") || name.hasPrefix("haltere")
         }
 
         // Rest-pose FK in the fly's own frame (x forward, y left, z up) — matches flyRig.ts.
-        let bodyCount = min(dyn.nBody, min(dyn.parent.count, min(dyn.bodyPos.count, dyn.bodyQuat.count)))
-        var restPos = Array(repeating: Vec3.zero, count: dyn.nBody)
-        var restRot = Array(repeating: Mat3.identity, count: dyn.nBody)
-        for b in 0..<bodyCount {
+        let nBody = min(dyn.nBody, min(dyn.parent.count, min(dyn.bodyPos.count, dyn.bodyQuat.count)))
+        var restPos = Array(repeating: Vec3.zero, count: max(0, dyn.nBody))
+        var restRot = Array(repeating: Mat3.identity, count: max(0, dyn.nBody))
+        for b in 0..<nBody {
             let localR = quatToMat(dyn.bodyQuat[b])
             let p = dyn.parent[b]
-            if p >= 0 && p < bodyCount {
+            if p >= 0 && p < nBody {
                 restPos[b] = restPos[p] + restRot[p] * dyn.bodyPos[b]
                 restRot[b] = restRot[p] * localR
             } else {
@@ -1066,11 +1076,11 @@ final class WorldModel: ObservableObject {
                 restRot[b] = Mat3.identity
             }
         }
-        let axisJointCount = min(dyn.nj, min(dyn.jointBody.count, dyn.axis.count))
-        var restAxis = Array(repeating: Vec3(0, 0, 1), count: dyn.nj)
-        for j in 0..<axisJointCount {
+        let nAxis = min(dyn.nj, min(dyn.jointBody.count, dyn.axis.count))
+        var restAxis = Array(repeating: Vec3(0, 0, 1), count: max(0, dyn.nj))
+        for j in 0..<nAxis {
             let b = dyn.jointBody[j]
-            if b >= 0 && b < bodyCount {
+            if b >= 0 && b < nBody {
                 let a = restRot[b] * dyn.axis[j]
                 let len = a.length
                 restAxis[j] = len > 1e-12 ? (a / len) : Vec3(0, 0, 1)
@@ -1078,7 +1088,7 @@ final class WorldModel: ObservableObject {
         }
 
         var bodyPosByName: [String: Vec3] = [:]
-        for b in 0..<min(bodyCount, dyn.asset.bodies.count) {
+        for b in 0..<min(dyn.nBody, dyn.asset.bodies.count) {
             bodyPosByName[dyn.asset.bodies[b].name] = restPos[b]
         }
 
@@ -1106,7 +1116,7 @@ final class WorldModel: ObservableObject {
                 ?? tarsusPos
 
             // Of the coxa's hinges, the one closest to vertical swings the leg fore and aft.
-            let coxaJoints = (0..<axisJointCount).filter {
+            let coxaJoints = (0..<dyn.nj).filter {
                 let b = dyn.jointBody[$0]
                 return b >= 0 && b < dyn.asset.bodies.count && dyn.asset.bodies[b].name == "coxa_\(id)"
             }
@@ -1139,7 +1149,7 @@ final class WorldModel: ObservableObject {
 
         // Exact GFly mirror rule across the body's midplane (y -> -y).
         dnMirrorSign.removeAll(keepingCapacity: true)
-        for j in 0..<min(jointNameCount, restAxis.count) {
+        for j in 0..<dyn.nj {
             let name = dyn.jointName[j]
             guard name.hasSuffix("_left") else { continue }
             let rName = String(name.dropLast(5)) + "_right"
@@ -1392,11 +1402,10 @@ final class WorldModel: ObservableObject {
     }
 
     func render() {
-        // Hide the fly's own 51k-tri mesh from its eye cameras (world = 0x1,
-        // fly = 0x2, main camera = 0x3, eye cameras = 0x1) — once, before
-        // either mode renders. Then stand the DN driver up (no-op once done).
         if !worldMasksApplied {
             worldMasksApplied = true
+            // Hide the fly's own 51k-tri mesh from its own eyes (categoryBitMask):
+            // world = 0x1, fly = 0x2, main camera = 0x3, eye cameras = 0x1.
             for n in world.nodes {
                 n.categoryBitMask = 0x2
             }
@@ -1465,108 +1474,99 @@ final class WorldModel: ObservableObject {
 /// Captures the exact same outward 3D view shown in the `left eye` and
 /// `right eye` panes and writes it into two tiny `.r8Unorm` luminance textures
 /// so the brain's `sampleRetina` kernel genuinely sees the simulated world.
+/// Fast pure-math raycaster for the fly's left and right compound eyes.
+/// Replaces the 2 extra SCNRenderer 3D passes (which stalled iPhone 11 at ~1.5 Hz)
+/// with direct slab-AABB + sphere raycasting against `FlyWorld.roomObstacles`.
+/// Renders crisp RGB eye cards for the user while writing luminance `.r8Unorm`
+/// textures directly into the connectome's `sampleRetina` Metal kernel.
 final class WorldEyeCapture {
-    let width = 48
-    let height = 32
-    private let renderer: SCNRenderer
+    let width = 64
+    let height = 40
+    private let world: FlyWorld
     private let leftTex: MTLTexture?
     private let rightTex: MTLTexture?
-    private var rgbaBuf: [UInt8]
+    private var leftRGB: [UInt8]
+    private var rightRGB: [UInt8]
     private var lumaBuf: [UInt8]
     private(set) var leftImage: UIImage?
     private(set) var rightImage: UIImage?
-    private(set) var leftLuminance: Float = 0
-    private(set) var rightLuminance: Float = 0
+    private(set) var leftLuminance: Float = 0.5
+    private(set) var rightLuminance: Float = 0.5
     private(set) var framesCaptured: Int = 0
     private var lastCaptureTime: CFTimeInterval = 0
-    private let minInterval: CFTimeInterval = 1.0 / 3.0    // ~1.5 Hz/eye staggered (zero main-thread stall)
-    private var captureLeftNext = true
+    private let minInterval: CFTimeInterval = 1.0 / 15.0 // 15 Hz BOTH eyes, negligible CPU cost
 
-    init(device: MTLDevice, scene: SCNScene) {
-        self.renderer = SCNRenderer(device: device, options: nil)
-        self.renderer.scene = scene
-        self.renderer.autoenablesDefaultLighting = false
+    init(device: MTLDevice, world: FlyWorld) {
+        self.world = world
         let desc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .r8Unorm, width: width, height: height, mipmapped: false)
         desc.usage = [.shaderRead]
         self.leftTex = device.makeTexture(descriptor: desc)
         self.rightTex = device.makeTexture(descriptor: desc)
-        self.rgbaBuf = [UInt8](repeating: 0, count: width * height * 4)
+        self.leftRGB = [UInt8](repeating: 0, count: width * height * 4)
+        self.rightRGB = [UInt8](repeating: 0, count: width * height * 4)
         self.lumaBuf = [UInt8](repeating: 0, count: width * height)
     }
 
-    /// Returns the latest `(left, right)` eye luminance textures. Captures a
-    /// fresh pair from `leftCamera` / `rightCamera` at most ~12 Hz.
     func captureIfNeeded(leftCamera: SCNNode,
                          rightCamera: SCNNode,
+                         foodPos: SIMD3<Float>?,
+                         loomPos: SIMD3<Float>?,
                          now: CFTimeInterval) -> (MTLTexture?, MTLTexture?) {
-        if framesCaptured == 0 {
-            // Prime both eyes once on the first frame.
-            lastCaptureTime = now
-            let time = CACurrentMediaTime()
-            if let lt = leftTex {
-                let (lum, img) = renderEye(camera: leftCamera, into: lt, at: time)
-                leftLuminance = lum
-                leftImage = img
-            }
-            if let rt = rightTex {
-                let (lum, img) = renderEye(camera: rightCamera, into: rt, at: time)
-                rightLuminance = lum
-                rightImage = img
-            }
-            framesCaptured &+= 1
-        } else if now - lastCaptureTime >= minInterval {
-            // Stagger one eye per capture tick to avoid double GPU/CPU stalls on main thread.
-            lastCaptureTime = now
-            let time = CACurrentMediaTime()
-            if captureLeftNext, let lt = leftTex {
-                let (lum, img) = renderEye(camera: leftCamera, into: lt, at: time)
-                leftLuminance = lum
-                leftImage = img
-            } else if let rt = rightTex {
-                let (lum, img) = renderEye(camera: rightCamera, into: rt, at: time)
-                rightLuminance = lum
-                rightImage = img
-            }
-            captureLeftNext.toggle()
-            framesCaptured &+= 1
+        guard framesCaptured == 0 || (now - lastCaptureTime >= minInterval) else {
+            return (leftTex, rightTex)
         }
+        lastCaptureTime = now
+        if let lt = leftTex {
+            let (lum, img) = raycastEye(camera: leftCamera, rgb: &leftRGB, into: lt, foodPos: foodPos, loomPos: loomPos)
+            leftLuminance = lum
+            leftImage = img
+        }
+        if let rt = rightTex {
+            let (lum, img) = raycastEye(camera: rightCamera, rgb: &rightRGB, into: rt, foodPos: foodPos, loomPos: loomPos)
+            rightLuminance = lum
+            rightImage = img
+        }
+        framesCaptured &+= 1
         return (leftTex, rightTex)
     }
 
-    private func renderEye(camera: SCNNode,
-                           into tex: MTLTexture,
-                           at time: CFTimeInterval) -> (Float, UIImage?) {
-        renderer.pointOfView = camera
-        let size = CGSize(width: width, height: height)
-        let img = renderer.snapshot(atTime: time, with: size, antialiasingMode: .none)
-        guard let cg = img.cgImage else { return (0, nil) }
-        let colorSpace = CGColorSpaceCreateDeviceRGB()
-        let ok = rgbaBuf.withUnsafeMutableBytes { raw -> Bool in
-            guard let base = raw.baseAddress,
-                  let ctx = CGContext(data: base,
-                                      width: width,
-                                      height: height,
-                                      bitsPerComponent: 8,
-                                      bytesPerRow: width * 4,
-                                      space: colorSpace,
-                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
-            else { return false }
-            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
-            return true
-        }
-        guard ok else { return (0, img) }
+    private func raycastEye(camera: SCNNode,
+                            rgb: inout [UInt8],
+                            into tex: MTLTexture,
+                            foodPos: SIMD3<Float>?,
+                            loomPos: SIMD3<Float>?) -> (Float, UIImage?) {
+        let m = camera.simdWorldTransform
+        let origin = SIMD3<Float>(m.columns.3.x, m.columns.3.y, m.columns.3.z)
+        let right = simd_normalize(SIMD3<Float>(m.columns.0.x, m.columns.0.y, m.columns.0.z))
+        let up = simd_normalize(SIMD3<Float>(m.columns.1.x, m.columns.1.y, m.columns.1.z))
+        let fwd = simd_normalize(-SIMD3<Float>(m.columns.2.x, m.columns.2.y, m.columns.2.z))
 
-        var sum: Int = 0
+        let aspect = Float(width) / Float(height)
+        let tanHalfFov: Float = 0.85 // wide compound-eye view (~80° vertical)
+        var sum = 0
         let count = width * height
-        for i in 0..<count {
-            let r = Int(rgbaBuf[i * 4 + 0])
-            let g = Int(rgbaBuf[i * 4 + 1])
-            let b = Int(rgbaBuf[i * 4 + 2])
-            let y = (77 * r + 150 * g + 29 * b) >> 8
-            lumaBuf[i] = UInt8(clamping: y)
-            sum += y
+
+        for py in 0..<height {
+            let v = (1.0 - 2.0 * (Float(py) + 0.5) / Float(height)) * tanHalfFov
+            let row = py * width
+            for px in 0..<width {
+                let u = (2.0 * (Float(px) + 0.5) / Float(width) - 1.0) * aspect * tanHalfFov
+                let dir = simd_normalize(fwd + right * u + up * v)
+                let hit = world.raycastRoom(origin: origin, dir: dir, maxDist: 22.0,
+                                            foodPos: foodPos, loomPos: loomPos)
+                let i = row + px
+                let o = i * 4
+                rgb[o + 0] = hit.r
+                rgb[o + 1] = hit.g
+                rgb[o + 2] = hit.b
+                rgb[o + 3] = 255
+                let y = (77 * Int(hit.r) + 150 * Int(hit.g) + 29 * Int(hit.b)) >> 8
+                lumaBuf[i] = UInt8(clamping: y)
+                sum += y
+            }
         }
+
         lumaBuf.withUnsafeBytes { raw in
             if let base = raw.baseAddress {
                 tex.replace(region: MTLRegionMake2D(0, 0, width, height),
@@ -1574,6 +1574,25 @@ final class WorldEyeCapture {
                             withBytes: base,
                             bytesPerRow: width)
             }
+        }
+
+        let img: UIImage? = rgb.withUnsafeBytes { raw in
+            guard let base = raw.baseAddress,
+                  let data = CFDataCreate(nil, base.assumingMemoryBound(to: UInt8.self), width * height * 4),
+                  let provider = CGDataProvider(data: data),
+                  let cg = CGImage(width: width,
+                                   height: height,
+                                   bitsPerComponent: 8,
+                                   bitsPerPixel: 32,
+                                   bytesPerRow: width * 4,
+                                   space: CGColorSpaceCreateDeviceRGB(),
+                                   bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                   provider: provider,
+                                   decode: nil,
+                                   shouldInterpolate: false,
+                                   intent: .defaultIntent)
+            else { return nil }
+            return UIImage(cgImage: cg)
         }
         return (Float(sum) / Float(count) / 255.0, img)
     }
