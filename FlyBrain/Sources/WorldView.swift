@@ -693,7 +693,7 @@ final class WorldModel: ObservableObject {
             dnPos = SIMD3<Double>(live.dynamics.rootPos.x, live.dynamics.rootPos.y, live.dynamics.rootPos.z)
             dnBaseZ = live.dynamics.rootPos.z
             let q = live.dynamics.rootQuat
-            dnYaw = atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+            dnYaw = atan2(2.0 * (q.x * q.w + q.y * q.z), 1.0 - 2.0 * (q.z * q.z + q.w * q.w))
             dnEvadeTimer = 0
             ensureDNLegCache()
             controlMode = .dnOctopus
@@ -935,16 +935,8 @@ final class WorldModel: ObservableObject {
         let qYaw = Quat(cos(dnYaw * 0.5), 0, 0, sin(dnYaw * 0.5))
         let qPitch = Quat(cos(pitchAngle * 0.5), 0, sin(pitchAngle * 0.5), 0)
         let qRoll = Quat(cos(bankRoll * 0.5), sin(bankRoll * 0.5), 0, 0)
-        // Compose yaw * pitch * roll
-        func qmul(_ a: Quat, _ b: Quat) -> Quat {
-            Quat(
-                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
-                a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
-                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
-                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
-            )
-        }
-        dyn.rootQuat = qmul(qYaw, qmul(qPitch, qRoll))
+        // Reuse FlyDynamics.quatMul (SIMD4 stored as w, x, y, z)
+        dyn.rootQuat = quatMul(qYaw, quatMul(qPitch, qRoll))
 
         // Differential left/right stride gains driven by `dnTurnRate`
         let baseStride = min(1.0, dnSpeed / 0.16)
@@ -1106,8 +1098,8 @@ final class WorldModel: ObservableObject {
     /// position, base height, Z-up yaw — out of the resting body pose, so
     /// booting straight into DN mode starts where the animal was stood up
     /// instead of at the origin. Re-syncing after switching back from 100%
-    /// is `toggleControlMode()`'s job; doing it every frame here would
-    /// accumulate `dnBaseZ`/`dnYaw` drift through `applyDNTripodPose()`.
+    /// is `toggleControlMode()`'s job; doing it every frame would accumulate
+    /// `dnBaseZ`/`dnYaw` drift through `applyDNTripodPose()`.
     private func ensureDNInitFromRest() {
         guard !dnRestInitDone else { return }
         dnRestInitDone = true
@@ -1121,8 +1113,9 @@ final class WorldModel: ObservableObject {
                               live.dynamics.rootPos.z)
         dnBaseZ = live.dynamics.rootPos.z
         let initQ = live.dynamics.rootQuat
-        dnYaw = atan2(2.0 * (initQ.w * initQ.z + initQ.x * initQ.y),
-                      1.0 - 2.0 * (initQ.y * initQ.y + initQ.z * initQ.z))
+        // FlyDynamics stores Quat as SIMD4(w, x, y, z) -> (.x, .y, .z, .w)
+        dnYaw = atan2(2.0 * (initQ.x * initQ.w + initQ.y * initQ.z),
+                      1.0 - 2.0 * (initQ.z * initQ.z + initQ.w * initQ.w))
         ensureDNLegCache()
     }
 
@@ -1166,7 +1159,12 @@ final class WorldModel: ObservableObject {
     }
 
     /// Simulated seconds since the animal was stood up.
-    var simulatedSeconds: Double { live.simulatedMS / 1000 }
+    var simulatedSeconds: Double {
+        controlMode == .dnOctopus ? dnAnimClock : (live.simulatedMS / 1000)
+    }
+    var displayRealtime: Double {
+        controlMode == .dnOctopus ? cordRealtime : live.realtime
+    }
 
     /// The lens's height above the floor plane, in the scene's own
     /// coordinates — the number the "the camera may not go under the floor"
@@ -1182,8 +1180,8 @@ final class WorldModel: ObservableObject {
 /// `right eye` panes and writes it into two tiny `.r8Unorm` luminance textures
 /// so the brain's `sampleRetina` kernel genuinely sees the simulated world.
 final class WorldEyeCapture {
-    let width = 96
-    let height = 64
+    let width = 160
+    let height = 108
     private let renderer: SCNRenderer
     private let leftTex: MTLTexture?
     private let rightTex: MTLTexture?
@@ -1195,7 +1193,7 @@ final class WorldEyeCapture {
     private(set) var rightLuminance: Float = 0
     private(set) var framesCaptured: Int = 0
     private var lastCaptureTime: CFTimeInterval = 0
-    private let minInterval: CFTimeInterval = 1.0 / 8.0    // ~8 Hz staggered (fly body excluded!)
+    private let minInterval: CFTimeInterval = 1.0 / 24.0   // ~12 Hz per eye staggered (fly excluded!)
     private var captureLeftNext = true
 
     init(device: MTLDevice, scene: SCNScene) {
@@ -1855,7 +1853,7 @@ struct WorldTransport: View {
                     .lineLimit(1)
                     .fixedSize()
 
-                Text(String(format: "%.2f×", model.live.realtime))
+                Text(String(format: "%.2f×", model.displayRealtime))
                     .font(.system(size: 11, design: .monospaced))
                     .monospacedDigit()
                     .foregroundStyle(.secondary)
