@@ -368,20 +368,56 @@ def weld(verts, faces, grid):
     return v, remap.reshape(-1, 3).astype(np.int32), n.astype(np.float32)
 
 
-def write_body(model, path: pathlib.Path, grid=1e-4):
-    """The animal's appearance, packed once: vertices, normals, faces."""
+def _weld_all(raw_meshes, grid, scale, keep_small=150):
+    out = []
+    total_f = 0
+    for rv, rf in raw_meshes:
+        g = grid if len(rf) < keep_small else grid * scale
+        v, f, n = weld(rv, rf, g)
+        out.append((v, f, n))
+        total_f += len(f)
+    return out, total_f
+
+
+def write_body(model, path: pathlib.Path, grid=1e-4, target_tris=55_000):
+    """The animal's appearance, packed once: vertices, normals, faces.
+    When target_tris > 0 and the raw welded mesh exceeds it, adaptively
+    clusters only the dense meshes (keeping small delicate meshes intact)
+    to land near target_tris (like GFly's ~47k triangles) for smooth mobile FPS.
+    """
     import mujoco
     va, fa = model.mesh_vertadr, model.mesh_faceadr
     nvert_total = model.mesh_vert.shape[0]
     nface_total = model.mesh_face.shape[0]
-    meshes, verts, norms, faces = [], [], [], []
-    off_v = off_f = 0
+    raw_meshes = []
     for i in range(model.nmesh):
         v0 = va[i]
         v1 = va[i + 1] if i + 1 < model.nmesh else nvert_total
         f0 = fa[i]
         f1 = fa[i + 1] if i + 1 < model.nmesh else nface_total
-        v, f, n = weld(model.mesh_vert[v0:v1], model.mesh_face[f0:f1], grid)
+        raw_meshes.append((model.mesh_vert[v0:v1], model.mesh_face[f0:f1]))
+
+    packed, total_f = _weld_all(raw_meshes, grid, 1.0)
+    if target_tris and total_f > target_tris:
+        lo, hi = 1.0, 200.0
+        best_packed, best_f = packed, total_f
+        for _ in range(12):
+            mid = (lo * hi) ** 0.5
+            cand, cf = _weld_all(raw_meshes, grid, mid)
+            if cf > target_tris:
+                lo = mid
+            else:
+                hi = mid
+                best_packed, best_f = cand, cf
+            if abs(cf - target_tris) <= target_tris * 0.08:
+                best_packed, best_f = cand, cf
+                break
+        log(f"  decimated body: {total_f:,} -> {best_f:,} triangles (target ~{target_tris:,})")
+        packed = best_packed
+
+    meshes, verts, norms, faces = [], [], [], []
+    off_v = off_f = 0
+    for i, (v, f, n) in enumerate(packed):
         meshes.append({
             "name": mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_MESH, i),
             "vert": [off_v, len(v)], "face": [off_f, len(f)],

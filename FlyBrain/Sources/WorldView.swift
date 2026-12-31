@@ -413,6 +413,7 @@ final class WorldModel: ObservableObject {
     /// octopus/descending-neuron mode (`DN`, skips 10 kHz physics for 60 FPS).
     @Published var controlMode: ControlMode = .fullPhysics
     @Published private(set) var dnStateLabel = "idle"
+    @Published private(set) var dnFlying = false
     private var dnPos = SIMD3<Double>(0, 0, 0)
     private var dnYaw: Double = 0
     private var prevEyeLumL: Float = 0.5
@@ -420,10 +421,18 @@ final class WorldModel: ObservableObject {
     private var dnEvadeTimer: Double = 0
     private var dnEvadeTurn: Double = 0
     private var dnGaitPhase: Double = 0
+    private var dnAnimClock: Double = 0
+    private var dnGroomTimer: Double = 0
+    private var dnAtFoodTimer: Double = 0
+    private var dnFlightAlt: Double = 0
+    private var dnTargetAlt: Double = 0
     private var dnSpeed: Double = 0
     private var dnTurnRate: Double = 0
     private var dnBaseZ: Double = 0
-    private var dnLegJoints: [(key: String, coxa: Int?, femur: Int?, tibia: Int?, restCoxa: Double, restFemur: Double, restTibia: Double, tripod: Double, side: Double)] = []
+    private var dnLegJoints: [(key: String, isFront: Bool, coxa: Int?, femur: Int?, tibia: Int?, restCoxa: Double, restFemur: Double, restTibia: Double, tripod: Double, side: Double)] = []
+    private var dnWingJoints: [(idx: Int, rest: Double, side: Double, name: String)] = []
+    private var dnHeadJoints: [(idx: Int, rest: Double, name: String)] = []
+    private var dnAbdomenJoints: [(idx: Int, rest: Double, name: String)] = []
     private var dnJointsReady = false
 
 
@@ -684,10 +693,28 @@ final class WorldModel: ObservableObject {
         }
     }
 
+    func toggleFlight() {
+        if controlMode != .dnOctopus {
+            toggleControlMode()
+        }
+        ensureDNLegCache()
+        if dnFlying || dnTargetAlt > 0.01 {
+            dnFlying = false
+            dnTargetAlt = 0.0
+            dnEvadeTimer = 0.0
+        } else {
+            dnFlying = true
+            dnTargetAlt = 0.24
+            dnGroomTimer = 0.0
+        }
+    }
+
     /// Lightweight octopus/DN step: skips the heavy 102-joint CPU solver while
     /// keeping the real connectome, real 3D compound eyes, and real odor plume
-    /// running. Behavior responds directly to real neural/sensory signals.
+    /// running. Implements differential turning tripod gait, standing fidget,
+    /// anterior grooming (front-leg rubbing), and looming-escape takeoff/flight.
     private func stepDNMode(dt: Double) {
+        dnAnimClock += dt
         let nowLumL = eyeCapture?.leftLuminance ?? prevEyeLumL
         let nowLumR = eyeCapture?.rightLuminance ?? prevEyeLumR
         let dL = nowLumL - prevEyeLumL
@@ -695,10 +722,14 @@ final class WorldModel: ObservableObject {
         prevEyeLumL = nowLumL
         prevEyeLumR = nowLumR
 
-        // Real visual looming detector from the two outward compound eyes
+        // Real visual looming detector (Giant Fiber-style escape launch)
         if (dL < -0.055 || dR < -0.055) && dnEvadeTimer <= 0 {
-            dnEvadeTimer = 0.65
-            dnEvadeTurn = (dL < dR) ? -1.0 : 1.0 // turn away from the darker side
+            dnEvadeTimer = 1.45
+            dnEvadeTurn = (dL < dR) ? -1.0 : 1.0
+            dnFlying = true
+            dnTargetAlt = 0.28
+            dnGroomTimer = 0.0
+            dnAtFoodTimer = 0.0
         }
 
         // Real neural arousal from connectome firing rate (clamped 0...1)
@@ -707,14 +738,32 @@ final class WorldModel: ObservableObject {
 
         var speed = 0.0
         var turnRate = 0.0
+        var grooming = false
+        var feeding = false
 
         if dnEvadeTimer > 0 {
             dnEvadeTimer -= dt
-            dnStateLabel = "evading looming"
-            speed = 0.34
-            turnRate = dnEvadeTurn * 2.8
+            dnStateLabel = dnFlightAlt > 0.04 ? "escape flight" : "evading takeoff"
+            speed = 0.42
+            turnRate = dnEvadeTurn * 2.4
+            if dnEvadeTimer <= 0 {
+                dnFlying = false
+                dnTargetAlt = 0.0
+            }
+        } else if dnFlying || dnFlightAlt > 0.015 {
+            dnStateLabel = dnTargetAlt > 0.01 ? "flying" : "landing"
+            let eyeBias = Double(nowLumR - nowLumL)
+            if odorDrive > 0.08 {
+                let toFood = world.odorField.source - dnPos
+                var err = atan2(toFood.y, toFood.x) - dnYaw
+                while err > .pi { err -= 2 * .pi }
+                while err < -.pi { err += 2 * .pi }
+                turnRate = max(-2.0, min(2.0, err * 1.8))
+            } else {
+                turnRate = max(-1.6, min(1.6, eyeBias * 1.5 + sin(dnAnimClock * 0.9) * 0.45))
+            }
+            speed = dnTargetAlt > 0.01 ? 0.30 : 0.14
         } else if odorDrive > 0.08 {
-            // Steer gently toward the real odor source (banana dish)
             let toFood = world.odorField.source - dnPos
             let desiredYaw = atan2(toFood.y, toFood.x)
             var err = desiredYaw - dnYaw
@@ -722,24 +771,55 @@ final class WorldModel: ObservableObject {
             while err < -.pi { err += 2 * .pi }
             let dist = (toFood.x * toFood.x + toFood.y * toFood.y).squareRoot()
             if dist < 0.14 {
-                dnStateLabel = "at food (smelling)"
+                dnAtFoodTimer += dt
+                if dnAtFoodTimer > 2.2 {
+                    dnGroomTimer = 2.6
+                    dnAtFoodTimer = 0.0
+                }
+                if dnGroomTimer > 0 {
+                    dnGroomTimer -= dt
+                    dnStateLabel = "grooming (ถูขา)"
+                    grooming = true
+                } else {
+                    dnStateLabel = "feeding (ดมอาหาร)"
+                    feeding = true
+                }
                 speed = 0.0
-                turnRate = err * 1.4
+                turnRate = err * 0.9
             } else {
+                dnAtFoodTimer = 0.0
                 dnStateLabel = "foraging → food"
                 speed = 0.16 + 0.10 * min(1.0, odorDrive)
-                turnRate = max(-2.2, min(2.2, err * 2.4))
+                turnRate = max(-2.4, min(2.4, err * 2.5))
             }
-        } else if arousal > 0.25 {
-            dnStateLabel = "exploring"
-            speed = 0.10 * arousal
-            let eyeBias = Double(nowLumR - nowLumL)
-            turnRate = max(-1.2, min(1.2, eyeBias * 1.8))
-        } else {
-            dnStateLabel = "idle"
+        } else if dnGroomTimer > 0 {
+            dnGroomTimer -= dt
+            dnStateLabel = "grooming (ถูขา)"
+            grooming = true
             speed = 0.0
             turnRate = 0.0
+        } else if arousal > 0.25 {
+            dnStateLabel = "exploring"
+            speed = 0.11 * arousal
+            let eyeBias = Double(nowLumR - nowLumL)
+            turnRate = max(-1.6, min(1.6, eyeBias * 1.8 + sin(dnAnimClock * 0.7) * 0.35))
+            // Occasional spontaneous anterior grooming pause
+            if sin(dnAnimClock * 0.27) > 0.96 {
+                dnGroomTimer = 2.4
+            }
+        } else {
+            dnStateLabel = "idle (fidget)"
+            speed = 0.0
+            turnRate = 0.0
+            if sin(dnAnimClock * 0.35) > 0.92 {
+                dnGroomTimer = 2.2
+            }
         }
+
+        // Smooth vertical flight / landing altitude
+        let altLerp = min(1.0, dt * (dnTargetAlt > dnFlightAlt ? 4.8 : 3.2))
+        dnFlightAlt += (dnTargetAlt - dnFlightAlt) * altLerp
+        if dnFlightAlt < 0.004 && dnTargetAlt == 0 { dnFlightAlt = 0 }
 
         dnSpeed = speed
         dnTurnRate = turnRate
@@ -753,14 +833,13 @@ final class WorldModel: ObservableObject {
         if r > maxR {
             dnPos.x *= maxR / r
             dnPos.y *= maxR / r
-            dnYaw += .pi * 0.45 * dt
+            dnYaw += .pi * 0.65 * dt
         }
 
-        // Advance alternating Drosophila tripod gait phase proportionally to real speed
-        if speed > 0.005 {
-            dnGaitPhase += dt * (4.5 + 22.0 * speed)
+        if speed > 0.005 && dnFlightAlt < 0.03 {
+            dnGaitPhase += dt * (5.0 + 22.0 * speed + 2.8 * abs(turnRate))
         }
-        applyDNTripodPose()
+        applyDNTripodPose(grooming: grooming, feeding: feeding)
     }
 
     private func ensureDNLegCache() {
@@ -776,9 +855,11 @@ final class WorldModel: ObservableObject {
             let femurIdx = femurJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
             let tibiaIdx = tibiaJ.flatMap { live.dynamics.hingeIndex(named: $0.name) }
             let side: Double = key.contains("left") ? 1.0 : -1.0
+            let isFront = key.contains("front") || key.contains("T1")
             let phaseOffset: Double = tripodA.contains(key) ? 0.0 : .pi
             dnLegJoints.append((
                 key: key,
+                isFront: isFront,
                 coxa: coxaIdx, femur: femurIdx, tibia: tibiaIdx,
                 restCoxa: coxaJ?.rest ?? 0.0,
                 restFemur: femurJ?.rest ?? 0.0,
@@ -787,34 +868,137 @@ final class WorldModel: ObservableObject {
                 side: side
             ))
         }
-    }
-
-    /// Peripheral "octopus arm" kinematic stepping: moves each of the 6 legs in a
-    /// real alternating tripod gait (Tripod A vs Tripod B, 180° out of phase)
-    /// driven strictly by the current brain-commanded `dnSpeed`.
-    private func applyDNTripodPose() {
+        // Dynamically cache wing, head, and abdomen hinges by name
         let dyn = live.dynamics
-        dyn.rootPos = Vec3(dnPos.x, dnPos.y, dnBaseZ)
-        dyn.rootQuat = Quat(cos(dnYaw * 0.5), 0, 0, sin(dnYaw * 0.5))
-
-        let strideScale = min(1.0, dnSpeed / 0.16)
-        for leg in dnLegJoints {
-            let phi = dnGaitPhase + leg.tripod
-            let swing = max(0.0, cos(phi))          // >0 during lifted swing phase
-            let sweep = sin(phi) * 0.24 * strideScale * leg.side
-            let liftFemur = swing * 0.26 * strideScale
-            let bendTibia = swing * 0.30 * strideScale
-
-            if let ci = leg.coxa, ci < dyn.q.count {
-                dyn.q[ci] = leg.restCoxa + sweep
-            }
-            if let fi = leg.femur, fi < dyn.q.count {
-                dyn.q[fi] = leg.restFemur - liftFemur
-            }
-            if let ti = leg.tibia, ti < dyn.q.count {
-                dyn.q[ti] = leg.restTibia + bendTibia
+        for (i, name) in dyn.jointName.enumerated() where i < dyn.q.count {
+            let lower = name.lowercased()
+            let rest = dyn.q[i]
+            if lower.contains("wing") {
+                let side: Double = lower.contains("left") ? 1.0 : (lower.contains("right") ? -1.0 : 1.0)
+                dnWingJoints.append((idx: i, rest: rest, side: side, name: lower))
+            } else if lower.contains("head") {
+                dnHeadJoints.append((idx: i, rest: rest, name: lower))
+            } else if lower.contains("abdomen") {
+                dnAbdomenJoints.append((idx: i, rest: rest, name: lower))
             }
         }
+    }
+
+    /// Multi-behavior kinematic pose:
+    /// - Differential tripod gait (left/right stride scales with `dnTurnRate`!)
+    /// - CoM bobbing at mid-stance + slight roll banking during turns & flight
+    /// - Flight pose: legs tucked cleanly + rapid wingbeats
+    /// - Anterior grooming: middle/hind legs planted, both front legs lifted & rubbed
+    /// - Standing fidget & feeding: subtle breathing & head bob so fly never freezes
+    private func applyDNTripodPose(grooming: Bool, feeding: Bool) {
+        let dyn = live.dynamics
+        let airborne = dnFlightAlt > 0.025
+        let airBlend = min(1.0, dnFlightAlt / 0.14)
+
+        // Subtle CoM vertical bobbing (mid-stance peak) or breathing when idle
+        let bobZ: Double = airborne
+            ? sin(dnAnimClock * 9.0) * 0.012
+            : (dnSpeed > 0.005
+                ? abs(sin(dnGaitPhase)) * 0.006 * min(1.0, dnSpeed / 0.18)
+                : sin(dnAnimClock * 3.2) * 0.002)
+        dyn.rootPos = Vec3(dnPos.x, dnPos.y, dnBaseZ + dnFlightAlt + bobZ)
+
+        // Slight body roll into turns & forward pitch during flight / feeding
+        let bankRoll = max(-0.28, min(0.28, -dnTurnRate * (airborne ? 0.14 : 0.045)))
+        let pitchAngle = airborne
+            ? 0.22
+            : (feeding ? -0.10 : (grooming ? 0.08 : 0.0))
+
+        let qYaw = Quat(cos(dnYaw * 0.5), 0, 0, sin(dnYaw * 0.5))
+        let qPitch = Quat(cos(pitchAngle * 0.5), 0, sin(pitchAngle * 0.5), 0)
+        let qRoll = Quat(cos(bankRoll * 0.5), sin(bankRoll * 0.5), 0, 0)
+        // Compose yaw * pitch * roll
+        func qmul(_ a: Quat, _ b: Quat) -> Quat {
+            Quat(
+                a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+                a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+                a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+                a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w
+            )
+        }
+        dyn.rootQuat = qmul(qYaw, qmul(qPitch, qRoll))
+
+        // Differential left/right stride gains driven by `dnTurnRate`
+        let baseStride = min(1.0, dnSpeed / 0.16)
+        let turnNorm = max(-1.0, min(1.0, dnTurnRate / 2.2))
+        // Turning left (+turnNorm): left legs shorten/pivot, right legs lengthen!
+        let leftGain = max(-0.55, min(1.35, 1.0 - 0.85 * turnNorm))
+        let rightGain = max(-0.55, min(1.35, 1.0 + 0.85 * turnNorm))
+
+        let groomPhase = dnAnimClock * 15.0
+        for leg in dnLegJoints {
+            if airborne {
+                // Flight posture: tuck all 6 legs smoothly under the thorax
+                let tuckFemur = 0.52 * airBlend
+                let tuckTibia = 0.65 * airBlend
+                if let ci = leg.coxa, ci < dyn.q.count { dyn.q[ci] = leg.restCoxa }
+                if let fi = leg.femur, fi < dyn.q.count { dyn.q[fi] = leg.restFemur - tuckFemur }
+                if let ti = leg.tibia, ti < dyn.q.count { dyn.q[ti] = leg.restTibia + tuckTibia }
+            } else if grooming && leg.isFront {
+                // Anterior grooming (DNg11/DNg12): raise both front legs & rub alternately
+                let rub = sin(groomPhase + (leg.side > 0 ? 0.0 : .pi))
+                let headSweep = sin(dnAnimClock * 4.5) * 0.16
+                if let ci = leg.coxa, ci < dyn.q.count {
+                    dyn.q[ci] = leg.restCoxa - leg.side * (0.42 + 0.10 * rub)
+                }
+                if let fi = leg.femur, fi < dyn.q.count {
+                    dyn.q[fi] = leg.restFemur - (0.68 + 0.22 * rub + headSweep)
+                }
+                if let ti = leg.tibia, ti < dyn.q.count {
+                    dyn.q[ti] = leg.restTibia + (0.48 - 0.26 * rub)
+                }
+            } else if dnSpeed > 0.005 {
+                // Real alternating tripod gait with differential turning gains
+                let sideGain = (leg.side > 0) ? leftGain : rightGain
+                let phi = dnGaitPhase + leg.tripod
+                let swing = max(0.0, cos(phi))
+                let sweep = sin(phi) * 0.25 * baseStride * sideGain * leg.side
+                let liftScale = max(0.35, abs(sideGain)) * baseStride
+                let liftFemur = swing * 0.28 * liftScale
+                let bendTibia = swing * 0.32 * liftScale
+                if let ci = leg.coxa, ci < dyn.q.count { dyn.q[ci] = leg.restCoxa + sweep }
+                if let fi = leg.femur, fi < dyn.q.count { dyn.q[fi] = leg.restFemur - liftFemur }
+                if let ti = leg.tibia, ti < dyn.q.count { dyn.q[ti] = leg.restTibia + bendTibia }
+            } else {
+                // Subtle standing fidget (never completely frozen)
+                let fidget = sin(dnAnimClock * 2.4 + leg.tripod) * 0.025
+                if let ci = leg.coxa, ci < dyn.q.count { dyn.q[ci] = leg.restCoxa + fidget * leg.side }
+                if let fi = leg.femur, fi < dyn.q.count { dyn.q[fi] = leg.restFemur + fidget * 0.5 }
+                if let ti = leg.tibia, ti < dyn.q.count { dyn.q[ti] = leg.restTibia - fidget * 0.5 }
+            }
+        }
+
+        // Wingbeats during flight (or subtle resting posture when walking)
+        let wingPhase = dnAnimClock * 42.0 // aliased visual buzz at display rate
+        for w in dnWingJoints {
+            if airborne {
+                if w.name.contains("pitch") || w.name.contains("rot") {
+                    dyn.q[w.idx] = w.rest + sin(wingPhase + .pi * 0.5) * 0.45 * airBlend
+                } else {
+                    dyn.q[w.idx] = w.rest + sin(wingPhase) * 0.85 * airBlend * w.side
+                }
+            } else {
+                dyn.q[w.idx] = w.rest + sin(dnAnimClock * 1.8) * 0.02 * w.side
+            }
+        }
+
+        // Head bobbing during grooming / feeding / fidget
+        let headNod = grooming ? sin(dnAnimClock * 7.5) * 0.14 : (feeding ? -0.18 + sin(dnAnimClock * 6.0) * 0.06 : sin(dnAnimClock * 1.9) * 0.04)
+        for h in dnHeadJoints {
+            dyn.q[h.idx] = h.rest + headNod
+        }
+
+        // Gentle abdomen breathing / flight counter-pitch
+        let abd = airborne ? -0.14 : sin(dnAnimClock * 3.1) * 0.04
+        for a in dnAbdomenJoints {
+            dyn.q[a.idx] = a.rest + abd
+        }
+
         dyn.kinematics()
     }
 
@@ -1590,11 +1774,12 @@ struct WorldTransport: View {
             }
 
             // Row 2: equal-width world actions (never wrap vertically)
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 Button { model.dropFood() } label: {
                     Label("วางอาหาร", systemImage: "leaf.fill")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 2)
                 }
@@ -1603,12 +1788,26 @@ struct WorldTransport: View {
 
                 Button { model.throwObject() } label: {
                     Label("โยนวัตถุ", systemImage: "circle.fill")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 2)
                 }
                 .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button { model.toggleFlight() } label: {
+                    Label(model.dnFlying ? "ลงจอด" : "บินขึ้น",
+                          systemImage: model.dnFlying ? "arrow.down.circle.fill" : "paperplane.fill")
+                        .font(.system(size: 11, weight: .semibold))
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 2)
+                }
+                .buttonStyle(.bordered)
+                .tint(model.dnFlying ? .orange : .indigo)
                 .controlSize(.small)
             }
         }

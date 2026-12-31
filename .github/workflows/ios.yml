@@ -274,9 +274,9 @@ jobs:
                b['foot_contacts_mean'] >= 4.0),
               ('it did not fall over', not b['fell_over']),
               ('the body geometry was written',
-               body.exists() and body.stat().st_size > 1_000_000),
+               body.exists() and body.stat().st_size > 250_000),
               ("the model's own meshes survived the packing",
-               r['body_geometry']['n_face'] > 100_000),
+               r['body_geometry']['n_face'] > 20_000),
               ('the recording has frames in it', r['frames']['n'] > 10),
               ('the frame file is exactly the size the manifest says',
                frames.stat().st_size
