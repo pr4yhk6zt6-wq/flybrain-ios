@@ -96,7 +96,7 @@ final class WorldRig {
         let c = SCNCamera()
         c.fieldOfView = fov
         c.zNear = 0.015          // starts just outside the compound eye surface
-        c.zFar = 6.0
+        c.zFar = 35.0
         n.camera = c
         root.addChildNode(n)
     }
@@ -135,7 +135,7 @@ final class WorldRig {
         let c = SCNCamera()
         c.fieldOfView = fov
         c.zNear = 0.015          // crisp depth precision; avoids z-fighting
-        c.zFar = 6.0             // default far plane is a hundred metres
+        c.zFar = 35.0             // default far plane is a hundred metres
         n.camera = c
         n.position = at
         root.addChildNode(n)
@@ -439,7 +439,7 @@ final class WorldModel: ObservableObject {
     @Published var tuningAmpScale: Double = 1.0
     /// Femur/tibia lift multiplier.
     @Published var tuningLiftScale: Double = 1.0
-    /// Gait frequency multiplier (phase advance per second).
+    /// Gait frequency multiplier (CPG base frequency).
     @Published var tuningHzScale: Double = 1.0
     /// Wing fold offsets added to the GFly fold constants (rad); the port
     /// mirrors them the same way it mirrors the constants.
@@ -563,6 +563,25 @@ final class WorldModel: ObservableObject {
     private var dnBaseRightLeg: Double = 0
     private var dnBaseWingPower: Double = 0
     private var dnBaseInitialized = false
+    // Muscle low-pass filtered rates (smooths raw spike-rate jitter) + hysteresis latch
+    private var smLeftLeg: Double = 0
+    private var smRightLeg: Double = 0
+    private var smFrontLeg: Double = 0
+    private var smMidRearLeg: Double = 0
+    private var smWingPower: Double = 0
+    private var smWingSteer: Double = 0
+    private var dnWingLatched = false
+    private var dnWalkLatched = false
+    private var dnGroomLatched = false
+    private var dnSmoothSpeed: Double = 0
+    private var dnSmoothTurn: Double = 0
+    // NeuroMechFly v2-inspired coupled-oscillator CPG + smooth behavior blends
+    private var dnCPGPhases: [Double] = [0, .pi, 0, .pi, 0, .pi] // T1L, T2L, T3L, T1R, T2R, T3R
+    private var dnCPGAmps: [Double] = [0, 0, 0, 0, 0, 0]
+    private var dnFlightBlend: Double = 0
+    private var dnWalkBlend: Double = 0
+    private var dnGroomBlend: Double = 0
+    private var dnFeedBlend: Double = 0
     private var dnBrainUpdates: Int = 0
     private var dnLeftPools: [String] = []
     private var dnRightPools: [String] = []
@@ -920,6 +939,15 @@ final class WorldModel: ObservableObject {
         dnWingSteerDiff = wsL - wsR
         dnDescRate = Double(sim.groupRate("descending"))
 
+        // Low-pass filter (analogous to insect muscle fusion time constant)
+        let k = dnBrainUpdates == 0 ? 1.0 : 0.16
+        smLeftLeg += (dnLeftLegRate - smLeftLeg) * k
+        smRightLeg += (dnRightLegRate - smRightLeg) * k
+        smFrontLeg += (dnFrontLegRate - smFrontLeg) * k
+        smMidRearLeg += (dnMidRearLegRate - smMidRearLeg) * k
+        smWingPower += (dnWingPowerRate - smWingPower) * k
+        smWingSteer += (dnWingSteerDiff - smWingSteer) * k
+
         if !dnBaseInitialized && dnBrainUpdates >= 3 {
             dnBaseLeftLeg = dnLeftLegRate
             dnBaseRightLeg = dnRightLegRate
@@ -953,54 +981,70 @@ final class WorldModel: ObservableObject {
         prevEyeLumL = nowLumL
         prevEyeLumR = nowLumR
 
-        // Delta motor drive relative to the connectome's own firing baseline.
-        let dLegL = dnBaseInitialized ? (dnLeftLegRate - dnBaseLeftLeg) : 0.0
-        let dLegR = dnBaseInitialized ? (dnRightLegRate - dnBaseRightLeg) : 0.0
+        // Smoothed delta motor drive relative to the connectome's own firing baseline.
+        let dLegL = dnBaseInitialized ? (smLeftLeg - dnBaseLeftLeg) : 0.0
+        let dLegR = dnBaseInitialized ? (smRightLeg - dnBaseRightLeg) : 0.0
         let legSum = (dLegL + dLegR) * 0.5
         let legDiff = dLegR - dLegL
-        let wingDelta = dnBaseInitialized ? (dnWingPowerRate - dnBaseWingPower) : 0.0
+        let wingDelta = dnBaseInitialized ? (smWingPower - dnBaseWingPower) : 0.0
+        let frontBias = smFrontLeg - smMidRearLeg
 
-        // Speed & turning emerge from the brain's real L/R motor pool balance & wing pools.
-        // Manual flight toggle (`dnTargetAlt > 0` set directly by the user) still works.
-        let wingActive = dnFlying || (wingDelta > 2.2)
-        let speedScale = max(0.0, min(1.0, (legSum + 0.6) / 6.0))
-        let brainTurn = max(-2.4, min(2.4, (legDiff * 0.45) + (dnWingSteerDiff * 0.35)))
-        let eyeTurn = (dR - dL) * 4.0
+        // Schmitt-trigger hysteresis latches (zero hardcoded timers, eliminates rapid state chatter!)
+        if dnWingLatched {
+            if wingDelta < 0.7 { dnWingLatched = false }
+        } else {
+            if wingDelta > 2.8 { dnWingLatched = true }
+        }
 
-        var speed: Double
-        var turnRate: Double
+        let speedScale = max(0.0, min(1.0, (legSum + 0.5) / 6.5))
+        if dnWalkLatched {
+            if speedScale < 0.10 { dnWalkLatched = false }
+        } else {
+            if speedScale > 0.24 { dnWalkLatched = true }
+        }
+
+        if dnGroomLatched {
+            if frontBias < 0.8 || dnWalkLatched { dnGroomLatched = false }
+        } else {
+            if frontBias > 1.8 && !dnWalkLatched { dnGroomLatched = true }
+        }
+
+        let wingActive = dnFlying || dnWingLatched
+        let brainTurn = max(-1.8, min(1.8, (legDiff * 0.30) + (smWingSteer * 0.22)))
+        let eyeTurn = max(-0.8, min(0.8, (dR - dL) * 2.0))
+
+        var targetSpeed: Double
+        var targetTurn: Double
         var grooming = false
         var feeding = false
 
         if wingActive {
             dnStateLabel = dnFlying ? "flying (manual)" : "flying (brain wing pools)"
-            speed = max(0.18, 0.28 + speedScale * 0.25)
-            turnRate = max(-2.6, min(2.6, brainTurn + eyeTurn))
+            targetSpeed = max(0.18, 0.26 + speedScale * 0.22)
+            targetTurn = max(-2.0, min(2.0, brainTurn + eyeTurn))
             if !dnFlying {
-                // Continuous altitude driven by live wing power rate — no fixed timer!
-                dnTargetAlt = max(0.0, min(2.2, (wingDelta - 1.5) * 0.22))
+                dnTargetAlt = max(0.0, min(2.0, (wingDelta - 0.7) * 0.22))
             }
         } else {
             if !dnFlying { dnTargetAlt = 0.0 }
-            let frontBias = dnFrontLegRate - dnMidRearLegRate
-            if speedScale > 0.14 {
+            if dnWalkLatched {
                 dnStateLabel = odorDrive > 0.08 ? "foraging (brain)" : "walking (brain)"
-                speed = 0.08 + speedScale * 0.32
-                turnRate = max(-2.5, min(2.5, brainTurn + eyeTurn))
-            } else if frontBias > 1.2 {
+                targetSpeed = 0.08 + speedScale * 0.28
+                targetTurn = max(-1.9, min(1.9, brainTurn + eyeTurn))
+            } else if dnGroomLatched {
                 dnStateLabel = "grooming (brain T1)"
                 grooming = true
-                speed = 0.0
-                turnRate = brainTurn * 0.25
+                targetSpeed = 0.0
+                targetTurn = brainTurn * 0.2
             } else if odorDrive > 0.12 {
                 dnStateLabel = "feeding (odor)"
                 feeding = true
-                speed = 0.0
-                turnRate = brainTurn * 0.3
+                targetSpeed = 0.0
+                targetTurn = brainTurn * 0.2
             } else {
                 dnStateLabel = "resting (brain)"
-                speed = 0.0
-                turnRate = brainTurn * 0.2
+                targetSpeed = 0.0
+                targetTurn = brainTurn * 0.15
             }
         }
 
@@ -1010,24 +1054,30 @@ final class WorldModel: ObservableObject {
         case .auto:
             break
         case .forceWalk:
-            speed = 0.20; turnRate = 0.0; grooming = false; feeding = false
+            targetSpeed = 0.20; targetTurn = 0.0; grooming = false; feeding = false
             dnFlying = false; dnTargetAlt = 0.0
         case .forceIdle:
-            speed = 0.0; turnRate = 0.0; grooming = false; feeding = false
+            targetSpeed = 0.0; targetTurn = 0.0; grooming = false; feeding = false
             dnFlying = false; dnTargetAlt = 0.0
         case .forceGroom:
-            speed = 0.0; turnRate = 0.0; grooming = true; feeding = false
+            targetSpeed = 0.0; targetTurn = 0.0; grooming = true; feeding = false
             dnFlying = false; dnTargetAlt = 0.0
         case .forceFly:
-            speed = 0.30; turnRate = 0.0; grooming = false; feeding = false
-            dnFlying = true; dnTargetAlt = 2.2
+            targetSpeed = 0.30; targetTurn = 0.0; grooming = false; feeding = false
+            dnFlying = true; dnTargetAlt = 2.0
         }
 
-        // Smooth physical vertical lift/descent
-        let altLerp = min(1.0, dt * (dnTargetAlt > dnFlightAlt ? 4.2 : 2.8))
+        // Smooth physical velocity & vertical lift/descent (no snapping)
+        let velLerp = min(1.0, dt * 5.0)
+        dnSmoothSpeed += (targetSpeed - dnSmoothSpeed) * velLerp
+        dnSmoothTurn += (targetTurn - dnSmoothTurn) * velLerp
+
+        let altLerp = min(1.0, dt * (dnTargetAlt > dnFlightAlt ? 3.5 : 2.2))
         dnFlightAlt += (dnTargetAlt - dnFlightAlt) * altLerp
         if dnFlightAlt < 0.004 && dnTargetAlt == 0 { dnFlightAlt = 0 }
 
+        let speed = dnSmoothSpeed
+        let turnRate = dnSmoothTurn
         dnSpeed = speed
         dnTurnRate = turnRate
         dnYaw += turnRate * dt
@@ -1183,6 +1233,10 @@ final class WorldModel: ObservableObject {
     /// - Wing unfold (`open` lerp) + figure-8 stroke + turn bank + halteres
     /// - Flight leg tuck, standing fidget, and anterior foreleg grooming
     /// - Wings/halteres snap; every other joint eases (`min(1, dt * 22)`)
+    /// NeuroMechFly v2-inspired coupled-oscillator CPG + continuous state blending.
+    /// - 6 tripod-coupled phase oscillators (`T1L, T2L, T3L, T1R, T2R, T3R`)
+    /// - Continuous `flightBlend`, `walkBlend`, `groomBlend`, `feedBlend` (no hard cuts)
+    /// - Smooth wing unfold/fold and amplitude ramping driven by filtered brain rates
     private func applyDNTripodPose(dt: Double, grooming: Bool, feeding: Bool) {
         initDNPoseIfNeeded()
         ensureDNLegCache()
@@ -1190,9 +1244,19 @@ final class WorldModel: ObservableObject {
         let clampedDt = min(0.1, max(0.0, dt))
         let flying = dnFlying || dnFlightAlt > 0.025
         let airBlend = min(1.0, dnFlightAlt / 0.14)
+        let speedNorm = min(1.0, max(0.0, dnSpeed / 0.24))
+        let turnNorm = max(-1.0, min(1.0, dnTurnRate / 2.0))
 
-        // GFly wing constants (found by measuring flybody's rig). The pose
-        // sheet nudges the folds additively and scales the stroke and rate.
+        // Continuous state blend weights (eliminates abrupt pose snapping)
+        let blendRate = min(1.0, clampedDt * 6.0)
+        dnFlightBlend += ((flying ? 1.0 : 0.0) - dnFlightBlend) * blendRate
+        dnWalkBlend += (((!flying && speedNorm > 0.02) ? speedNorm : 0.0) - dnWalkBlend) * blendRate
+        dnGroomBlend += (((!flying && grooming) ? 1.0 : 0.0) - dnGroomBlend) * blendRate
+        dnFeedBlend += (((!flying && feeding) ? 1.0 : 0.0) - dnFeedBlend) * blendRate
+        let standBlend = max(0.0, 1.0 - max(dnFlightBlend, dnWalkBlend))
+
+        // GFly wing constants (measured on flybody's rig). The pose sheet
+        // nudges the folds additively and scales the stroke and rate.
         let foldYaw = 1.2 + tuningFoldYaw, foldPitch = -0.52 + tuningFoldPitch, foldRoll = 0.7 + tuningFoldRoll
         let strokeMean = -0.1, strokeAmp = 1.0 * tuningStrokeAmp
         let pitchMean = -0.07, pitchAmp = 0.7, rollMean = -0.2
@@ -1201,25 +1265,46 @@ final class WorldModel: ObservableObject {
         let femurFlip: Double = tuningFlipFemur ? -1.0 : 1.0
         let tibiaFlip: Double = tuningFlipTibia ? -1.0 : 1.0
 
-        dnWingOpen += ((flying ? 1.0 : 0.0) - dnWingOpen) * min(1.0, clampedDt * 12.0)
+        dnWingOpen += ((flying ? 1.0 : 0.0) - dnWingOpen) * min(1.0, clampedDt * 7.5)
         if dnWingOpen > 0.001 {
             dnWingPhase += clampedDt * wingHz * 2.0 * .pi
         }
 
-        // Upright root pose (CoM bob + gentle flight bank/pitch).
-        let speedNorm = min(1.0, max(0.0, dnSpeed / 0.24))
-        let turnNorm = max(-1.0, min(1.0, dnTurnRate / 2.2))
-        let bobZ: Double = flying
-            ? sin(dnAnimClock * 9.0) * 0.012
-            : (speedNorm > 0.02
-                ? abs(sin(dnGaitPhase)) * 0.006 * speedNorm
-                : sin(dnAnimClock * 3.2) * 0.002)
+        // ---- coupled tripod CPG step (Kuramoto-style phase coupling) -------
+        let targetBias: [Double] = [0, .pi, 0, .pi, 0, .pi]
+        let baseFreq = 2.0 * .pi * (1.2 + 6.5 * speedNorm) * tuningHzScale
+        let coupling = 9.0
+        var dPhi = [Double](repeating: baseFreq, count: 6)
+        for i in 0..<6 {
+            for j in 0..<6 where i != j {
+                let desired = targetBias[j] - targetBias[i]
+                dPhi[i] += (coupling / 5.0) * sin(dnCPGPhases[j] - dnCPGPhases[i] - desired)
+            }
+        }
+        let ampRate = min(1.0, clampedDt * 8.0)
+        for i in 0..<6 {
+            dnCPGPhases[i] += dPhi[i] * clampedDt
+            if dnCPGPhases[i] > 2.0 * .pi * 1000.0 {
+                dnCPGPhases[i] = dnCPGPhases[i].truncatingRemainder(dividingBy: 2.0 * .pi)
+            }
+            let isLeft = i < 3
+            let inside = (isLeft && turnNorm > 0) || (!isLeft && turnNorm < 0)
+            let turnGain = inside ? (1.0 - 0.55 * abs(turnNorm)) : (1.0 + 0.18 * abs(turnNorm))
+            let targetAmp = dnWalkBlend * (0.24 + 0.20 * speedNorm) * turnGain * tuningAmpScale
+            dnCPGAmps[i] += (targetAmp - dnCPGAmps[i]) * ampRate
+        }
+        dnGaitPhase = dnCPGPhases[0]
+
+        // Upright root pose (blended CoM bob + gentle flight bank/pitch)
+        let bobZ = (sin(dnAnimClock * 9.0) * 0.011) * dnFlightBlend
+            + (abs(sin(dnCPGPhases[0])) * 0.005 * dnWalkBlend)
+            + (sin(dnAnimClock * 3.0) * 0.0018 * standBlend)
         dyn.rootPos = Vec3(dnPos.x, dnPos.y, dnBaseZ + dnFlightAlt + bobZ)
 
-        let bankRoll = flying ? max(-0.16, min(0.16, -dnTurnRate * 0.08 * airBlend)) : 0.0
-        let pitchAngle = flying
-            ? (0.14 * airBlend)
-            : (feeding ? -0.06 : (grooming ? 0.05 : 0.0))
+        let bankRoll = max(-0.16, min(0.16, -dnTurnRate * 0.08 * airBlend)) * dnFlightBlend
+        let pitchAngle = (0.14 * airBlend) * dnFlightBlend
+            - 0.06 * dnFeedBlend
+            + 0.05 * dnGroomBlend
         let qYaw = Quat(cos(dnYaw * 0.5), 0, 0, sin(dnYaw * 0.5))
         let qPitch = Quat(cos(pitchAngle * 0.5), 0, sin(pitchAngle * 0.5), 0)
         let qRoll = Quat(cos(bankRoll * 0.5), sin(bankRoll * 0.5), 0, 0)
@@ -1245,75 +1330,73 @@ final class WorldModel: ObservableObject {
             setPairTarget("haltere_left", 0.18 * sin(p + .pi))
         }
 
-        // ---- legs -----------------------------------------------------------
-        if flying {
-            for L in dnGFlyLegs {
-                let fwd: Double = L.id.hasPrefix("T1") ? 0.45 : (L.id.hasPrefix("T3") ? -0.4 : 0.0)
-                dnJointTargets[L.swingIdx] = swingFlip * L.swingSign * fwd * o
-                dnJointTargets[L.femurIdx] = femurFlip * L.femurLift * 1.0 * o
-                dnJointTargets[L.tibiaIdx] = tibiaFlip * L.tibiaLift * 0.9 * o
+        // ---- blended legs (CPG walk + flight tuck + anterior grooming) -----
+        let duty = max(0.2, min(0.9, tuningDuty))
+        let t = dnAnimClock + dnFidgetSeed
+        for (idx, L) in dnGFlyLegs.enumerated() {
+            let ci = min(5, idx)
+            var ph = dnCPGPhases[ci].truncatingRemainder(dividingBy: 2.0 * .pi)
+            if ph < 0 { ph += 2.0 * .pi }
+            let u = ph / (2.0 * .pi)
+            let a = dnCPGAmps[ci]
+            let lift = (0.30 + 0.22 * speedNorm) * tuningLiftScale * dnWalkBlend
+            let walkSwing: Double
+            let walkUp: Double
+            if u < duty {
+                let k = u / duty
+                walkSwing = a * (1.0 - 2.0 * k)
+                walkUp = 0.0
+            } else {
+                let k = (u - duty) / (1.0 - duty)
+                walkSwing = a * (2.0 * k - 1.0)
+                walkUp = sin(k * .pi) * lift
             }
-        } else if speedNorm > 0.02 {
-            let s = speedNorm
-            let hz = (1.5 + 7.0 * s) * tuningHzScale
-            dnGaitPhase += clampedDt * hz * 2.0 * .pi
-            let amp = (0.22 + 0.22 * s) * tuningAmpScale
-            let lift = (0.35 + 0.25 * s) * tuningLiftScale
-            let duty = max(0.2, min(0.9, tuningDuty))
-            for L in dnGFlyLegs {
-                let inside = (L.left && turnNorm > 0) || (!L.left && turnNorm < 0)
-                let a = amp * (inside ? (1.0 - 0.6 * abs(turnNorm)) : (1.0 + 0.15 * abs(turnNorm)))
-                var ph = (dnGaitPhase + L.offset).truncatingRemainder(dividingBy: 2.0 * .pi)
-                if ph < 0 { ph += 2.0 * .pi }
-                let u = ph / (2.0 * .pi)
-                let swing: Double
-                let up: Double
-                if u < duty {
-                    let k = u / duty
-                    swing = a * (1.0 - 2.0 * k)
-                    up = 0.0
-                } else {
-                    let k = (u - duty) / (1.0 - duty)
-                    swing = a * (2.0 * k - 1.0)
-                    up = sin(k * .pi) * lift
-                }
-                dnJointTargets[L.swingIdx] = swingFlip * L.swingSign * swing
-                dnJointTargets[L.femurIdx] = femurFlip * L.femurUp * up * 0.6
-                dnJointTargets[L.tibiaIdx] = tibiaFlip * L.tibiaLift * up * 0.8
-            }
-            setPairTarget("antenna_left", 0.15 * s)
-            if let ai = dnJointIndexByName["abdomen"] {
-                dnJointTargets[ai] = 0.04 * sin(dnGaitPhase * 2.0)
-            }
-        } else {
-            // Standing fidget + feeding/grooming micro-motion.
-            let t = dnAnimClock + dnFidgetSeed
-            setPairTarget("antenna_abduct_left", 0.12 * sin(t * 1.3) + 0.06 * sin(t * 4.7))
-            if let ri = dnJointIndexByName["antenna_abduct_right"] {
-                dnJointTargets[ri] = 0.12 * sin(t * 1.1 + 2.0) * (dnMirrorSign["antenna_abduct_right"] ?? 1.0)
-            }
-            if let hi = dnJointIndexByName["head_twist"] {
-                dnJointTargets[hi] = 0.12 * sin(t * 0.7)
-            }
-            if let hi = dnJointIndexByName["head_abduct"] {
-                dnJointTargets[hi] = (feeding ? -0.16 : 0.0) + 0.05 * sin(t * 0.9 + 1.0)
-            }
-            for i in 1...4 {
-                let name = (i == 1) ? "abdomen" : "abdomen_\(i)"
-                if let ai = dnJointIndexByName[name] {
-                    dnJointTargets[ai] = 0.03 * sin(t * 6.5 + Double(i) * 0.3)
-                }
-            }
-            if grooming, let L = dnGFlyLegs.first {
+
+            let tuckFwd: Double = L.id.hasPrefix("T1") ? 0.45 : (L.id.hasPrefix("T3") ? -0.4 : 0.0)
+            let flySwing = L.swingSign * tuckFwd * o
+            let flyFemur = L.femurLift * 1.0 * o
+            let flyTibia = L.tibiaLift * 0.9 * o
+
+            var swing = L.swingSign * walkSwing * (1.0 - dnFlightBlend) + flySwing * dnFlightBlend
+            var femur = L.femurUp * walkUp * 0.6 * (1.0 - dnFlightBlend) + flyFemur * dnFlightBlend
+            var tibia = L.tibiaLift * walkUp * 0.8 * (1.0 - dnFlightBlend) + flyTibia * dnFlightBlend
+
+            // Smooth anterior T1 grooming blend (zero hard swap)
+            if L.id == "T1_left" && dnGroomBlend > 0.005 {
                 let up = 0.65 + 0.35 * abs(sin(dnAnimClock * 4.2))
-                dnJointTargets[L.swingIdx] = swingFlip * L.swingSign * 0.5 * up
-                dnJointTargets[L.femurIdx] = femurFlip * L.femurUp * (0.7 * up + 0.12 * sin(t * 40.0) * up)
-                dnJointTargets[L.tibiaIdx] = tibiaFlip * L.tibiaLift * 1.1 * up
+                let g = dnGroomBlend
+                swing = swing * (1.0 - g) + (L.swingSign * 0.5 * up) * g
+                femur = femur * (1.0 - g) + (L.femurUp * (0.7 * up + 0.12 * sin(t * 36.0) * up)) * g
+                tibia = tibia * (1.0 - g) + (L.tibiaLift * 1.1 * up) * g
+            }
+
+            dnJointTargets[L.swingIdx] = swingFlip * swing
+            dnJointTargets[L.femurIdx] = femurFlip * femur
+            dnJointTargets[L.tibiaIdx] = tibiaFlip * tibia
+        }
+
+        // ---- antennae, head, and abdomen micro-motion (blended) ------------
+        setPairTarget("antenna_left", 0.15 * dnWalkBlend)
+        setPairTarget("antenna_abduct_left", (0.10 * sin(t * 1.3) + 0.05 * sin(t * 4.7)) * standBlend)
+        if let ri = dnJointIndexByName["antenna_abduct_right"] {
+            dnJointTargets[ri] = (0.10 * sin(t * 1.1 + 2.0)) * standBlend * (dnMirrorSign["antenna_abduct_right"] ?? 1.0)
+        }
+        if let hi = dnJointIndexByName["head_twist"] {
+            dnJointTargets[hi] = 0.10 * sin(t * 0.7) * standBlend
+        }
+        if let hi = dnJointIndexByName["head_abduct"] {
+            dnJointTargets[hi] = (-0.16 * dnFeedBlend) + (0.04 * sin(t * 0.9 + 1.0) * standBlend)
+        }
+        for i in 1...4 {
+            let name = (i == 1) ? "abdomen" : "abdomen_\(i)"
+            if let ai = dnJointIndexByName[name] {
+                dnJointTargets[ai] = 0.03 * sin(dnCPGPhases[0] * 2.0) * dnWalkBlend
+                    + 0.025 * sin(t * 5.8 + Double(i) * 0.3) * standBlend
             }
         }
 
-        // Wings/halteres snap to target; every other joint eases (`min(1, dt * 22)`).
-        let ease = min(1.0, clampedDt * 22.0)
+        // Smooth joint easing (wings/halteres follow dnWingPhase directly)
+        let ease = min(1.0, clampedDt * 14.0)
         for i in 0..<min(dyn.nj, dyn.q.count) {
             let want = dnJointTargets[i] ?? 0.0
             let isWing = i < dnJointIsWing.count ? dnJointIsWing[i] : false
@@ -1963,7 +2046,7 @@ struct PoseDebugSheet: View {
             sliderRow("duty (stance)", $model.tuningDuty, 0.35...0.75, "%.2f")
             sliderRow("amp ×", $model.tuningAmpScale, 0.4...1.8)
             sliderRow("lift ×", $model.tuningLiftScale, 0.4...1.8)
-            sliderRow("gait Hz ×", $model.tuningHzScale, 0.5...2.0)
+            sliderRow("CPG Hz ×", $model.tuningHzScale, 0.5...2.0)
 
             sectionLabel("WINGS")
             sliderRow("fold yaw Δ (rad)", $model.tuningFoldYaw, -1.2...1.2)

@@ -429,18 +429,9 @@ final class FlyWorld: @unchecked Sendable {
         // Use SCNPlane (native XY plane, +Z normal) instead of SCNFloor (which
         // defaults to Y-up and stood up vertically like a grey wall cutting the
         // fly and the world in half). Sit 0.001 below the grid to prevent z-fighting.
-        let floor = SCNPlane(width: 4.0, height: 4.0)
-        floor.firstMaterial?.diffuse.contents = UIColor(white: 0.84, alpha: 1)
-        floor.firstMaterial?.roughness.contents = 1.0
-        floor.firstMaterial?.isDoubleSided = false
-        let floorNode = SCNNode(geometry: floor)
-        floorNode.name = "floor"
-        floorNode.position = SCNVector3(0, 0, floorZ - 0.001)
-        scene.rootNode.addChildNode(floorNode)
-        // A grid, so the ground reads as ground and you can see the animal
-        // move across it. Squares of a tenth of a body length (0.027 of the
-        // 0.27 units the animal is long).
-        let grid = FlyWorld.grid(extent: 0.6, step: 0.027, z: floorZ)
+        // Closed room v5 supplies its own full 10x8 wooden floor (`room_floor`),
+        // so omit the legacy 4x4 grey plane to prevent z-fighting/obscuring it.
+        let grid = FlyWorld.grid(extent: 0.6, step: 0.027, z: floorZ + 0.002)
         scene.rootNode.addChildNode(grid)
 
         let key = SCNNode()
@@ -563,7 +554,7 @@ final class FlyWorld: @unchecked Sendable {
         bulbMat.emission.contents = UIColor(red: 1.0, green: 0.94, blue: 0.72, alpha: 1.0)
 
         // Floor (facing +Z upward) & Ceiling (facing -Z downward)
-        addWall(w: W, h: D, pos: SCNVector3(0, 0, z - 0.002), euler: SCNVector3(0, 0, 0), m: floorMat, name: "room_floor")
+        addWall(w: W, h: D, pos: SCNVector3(0, 0, z - 0.004), euler: SCNVector3(0, 0, 0), m: floorMat, name: "room_floor")
         addWall(w: W, h: D, pos: SCNVector3(0, 0, z + H), euler: SCNVector3(Float.pi, 0, 0), m: ceilMat, name: "room_ceiling")
 
         // 4 inward-facing one-way walls
