@@ -573,6 +573,22 @@ final class WorldModel: ObservableObject {
     private var dnWingLatched = false
     private var dnWalkLatched = false
     private var dnGroomLatched = false
+    struct BrainSample {
+        let t: Double
+        let legL: Double
+        let legR: Double
+        let wing: Double
+        let frontBias: Double
+        let descHz: Double
+        let odor: Double
+        let state: Int // 0=rest, 1=walk, 2=groom, 3=feed, 4=fly
+    }
+    @Published private(set) var dnTelemetry: [BrainSample] = []
+    @Published private(set) var dnEventLog: [String] = []
+    private var dnLastLoggedState: String = ""
+    private var dnLastCollisionLogT: Double = -10
+    private var dnLastSampleT: Double = -10
+    private var dnCollisionCount: Int = 0
     private var dnSmoothSpeed: Double = 0
     private var dnSmoothTurn: Double = 0
     // NeuroMechFly v2-inspired coupled-oscillator CPG + smooth behavior blends
@@ -827,6 +843,7 @@ final class WorldModel: ObservableObject {
                                    Double(world.floor))
         world.placeFood(at: target)
         worldActionLine = "food placed — antennae & eyes sense it"
+        appendBrainEvent(String(format: "%.1fs • FOOD placed", dnAnimClock))
     }
 
     /// Launch a real dark looming sphere straight toward the fly's head so both
@@ -843,6 +860,7 @@ final class WorldModel: ObservableObject {
         loomingOrigin = SIMD3<Double>(Double(c.x) + ws.x, Double(c.y) + ws.y, Double(c.z) + ws.z)
         loomingTarget = SIMD3<Double>(Double(c.x) + we.x, Double(c.y) + we.y, Double(c.z) + we.z)
         loomingStart = CFAbsoluteTimeGetCurrent()
+        appendBrainEvent(String(format: "%.1fs • THROW looming", dnAnimClock))
 
         let node: SCNNode
         if let existing = loomingNode {
@@ -963,6 +981,60 @@ final class WorldModel: ObservableObject {
         dnBrainUpdates &+= 1
         cordLine = String(format: "DN brain %d · desc %.1f Hz · L %.1f R %.1f · wing %.1f",
                           dnBrainUpdates, dnDescRate, dnLeftLegRate, dnRightLegRate, dnWingPowerRate)
+
+        let stateCode: Int
+        if dnFlying || dnWingLatched { stateCode = 4 }
+        else if dnWalkLatched { stateCode = 1 }
+        else if dnGroomLatched { stateCode = 2 }
+        else if odorDrive > 0.12 { stateCode = 3 }
+        else { stateCode = 0 }
+
+        if dnAnimClock - dnLastSampleT >= 0.08 {
+            dnLastSampleT = dnAnimClock
+            let dL = dnBaseInitialized ? (smLeftLeg - dnBaseLeftLeg) : 0.0
+            let dR = dnBaseInitialized ? (smRightLeg - dnBaseRightLeg) : 0.0
+            let dW = dnBaseInitialized ? (smWingPower - dnBaseWingPower) : 0.0
+            let fb = smFrontLeg - smMidRearLeg
+            dnTelemetry.append(BrainSample(
+                t: dnAnimClock, legL: dL, legR: dR, wing: dW,
+                frontBias: fb, descHz: dnDescRate, odor: odorDrive, state: stateCode
+            ))
+            if dnTelemetry.count > 60 {
+                dnTelemetry.removeFirst(dnTelemetry.count - 60)
+            }
+        }
+        if dnStateLabel != dnLastLoggedState {
+            dnLastLoggedState = dnStateLabel
+            appendBrainEvent(String(format: "%.1fs → %@ (w=%.2f L=%.2f R=%.2f T1=%.2f od=%.2f)",
+                                    dnAnimClock, dnStateLabel,
+                                    dnBaseInitialized ? (smWingPower - dnBaseWingPower) : 0,
+                                    dnBaseInitialized ? (smLeftLeg - dnBaseLeftLeg) : 0,
+                                    dnBaseInitialized ? (smRightLeg - dnBaseRightLeg) : 0,
+                                    smFrontLeg - smMidRearLeg, odorDrive))
+        }
+    }
+
+    private func appendBrainEvent(_ line: String) {
+        dnEventLog.append(line)
+        if dnEventLog.count > 30 {
+            dnEventLog.removeFirst(dnEventLog.count - 30)
+        }
+    }
+
+    func exportBrainLog() -> String {
+        var lines: [String] = [
+            "=== FlyBrain Telemetry Log ===",
+            String(format: "baseL=%.3f baseR=%.3f baseWing=%.3f updates=%d collisions=%d",
+                   dnBaseLeftLeg, dnBaseRightLeg, dnBaseWingPower, dnBrainUpdates, dnCollisionCount),
+            "--- Events ---"
+        ]
+        lines.append(contentsOf: dnEventLog)
+        lines.append("--- Recent Samples (t,state,legL,legR,wing,T1bias,descHz,odor) ---")
+        for s in dnTelemetry.suffix(30) {
+            lines.append(String(format: "%.2f,%d,%.3f,%.3f,%.3f,%.3f,%.1f,%.3f",
+                                s.t, s.state, s.legL, s.legR, s.wing, s.frontBias, s.descHz, s.odor))
+        }
+        return lines.joined(separator: "\n")
     }
 
     /// Brain-driven locomotion: reads real connectome motor pool firing rates
@@ -1091,6 +1163,11 @@ final class WorldModel: ObservableObject {
         dnPos.y = bodyPos3.y
         if hitObstacle {
             dnYaw += (legDiff >= 0 ? 1.0 : -1.0) * .pi * 0.55 * dt
+            dnCollisionCount &+= 1
+            if dnAnimClock - dnLastCollisionLogT >= 1.5 {
+                dnLastCollisionLogT = dnAnimClock
+                appendBrainEvent(String(format: "%.1fs • HIT obstacle (%.2f, %.2f)", dnAnimClock, dnPos.x, dnPos.y))
+            }
         }
 
         applyDNTripodPose(dt: dt, grooming: grooming, feeding: feeding)
@@ -1753,6 +1830,7 @@ struct WorldScreen: View {
     @State private var leftOffset = CGSize(width: -118, height: 220)
     @State private var rightOffset = CGSize(width: 118, height: 220)
     @State private var showPanes = true
+    @State private var showBrainLog = false
     /// The live pose-tuning sheet — collapsed by default so it never clutters
     /// the scene; a small slider button in the corner opens it.
     @State private var showPoseDebug = false
@@ -1860,6 +1938,15 @@ struct WorldScreen: View {
                                         drive: model.rightEyeDrive)
                     }
                 }
+                if showBrainLog {
+                    VStack {
+                        Spacer()
+                        BrainLogPanel(model: model, onClose: { showBrainLog = false })
+                            .padding(.horizontal, 12)
+                            .padding(.bottom, max(120, bars.bottom + 12))
+                    }
+                    .transition(.move(edge: .bottom).combined(with: .opacity))
+                }
             }
         }
         .onPreferenceChange(BarHeightKey.self) { bars = $0 }
@@ -1887,6 +1974,11 @@ struct WorldScreen: View {
                 // and a screen with no way back is a screen that looks broken.
                 roundButton("arrow.counterclockwise") {
                     withAnimation(.easeInOut(duration: 0.25)) { model.resetView() }
+                }
+                roundButton(showBrainLog ? "waveform.path.ecg.rectangle.fill" : "waveform.path.ecg") {
+                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                        showBrainLog.toggle()
+                    }
                 }
             }
             // Close, panes and reset are the only things here: they never
@@ -2476,5 +2568,138 @@ struct WorldUnavailableView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(red: 0.965, green: 0.957, blue: 0.949))
         .padding()
+    }
+}
+
+
+// MARK: - Live Brain Telemetry & Log Panel
+
+struct BrainLogPanel: View {
+    @ObservedObject var model: WorldModel
+    let onClose: () -> Void
+    @State private var copied = false
+
+    private func stateColor(_ code: Int) -> Color {
+        switch code {
+        case 1: return .green
+        case 2: return .orange
+        case 3: return .yellow
+        case 4: return .blue
+        default: return Color.gray.opacity(0.45)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: "waveform.path.ecg")
+                    .font(.caption.bold())
+                Text("Brain Log")
+                    .font(.caption.bold())
+                Spacer()
+                Button(action: {
+                    UIPasteboard.general.string = model.exportBrainLog()
+                    copied = true
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { copied = false }
+                }) {
+                    Text(copied ? "Copied" : "Copy Log")
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.blue.opacity(0.16), in: Capsule())
+                }
+                Button(action: onClose) {
+                    Image(systemName: "xmark.circle.fill")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            // State timeline strip (shows immediately whether states chatter or hold steady)
+            HStack(spacing: 1) {
+                ForEach(Array(model.dnTelemetry.enumerated()), id: \.offset) { _, s in
+                    Rectangle()
+                        .fill(stateColor(s.state))
+                        .frame(height: 8)
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .clipShape(RoundedRectangle(cornerRadius: 3))
+
+            // Sparkline graphs with hysteresis enter/exit lines
+            sparkRow(title: "Leg L/R Δ", minV: -2, maxV: 6, threshA: 0.24, threshB: 0.10,
+                     valuesA: model.dnTelemetry.map { $0.legL }, colorA: .teal,
+                     valuesB: model.dnTelemetry.map { $0.legR }, colorB: .green)
+            sparkRow(title: "Wing Δ", minV: -1, maxV: 5, threshA: 2.8, threshB: 0.7,
+                     valuesA: model.dnTelemetry.map { $0.wing }, colorA: .blue,
+                     valuesB: nil, colorB: .clear)
+            sparkRow(title: "Front T1", minV: -2, maxV: 4, threshA: 1.8, threshB: 0.8,
+                     valuesA: model.dnTelemetry.map { $0.frontBias }, colorA: .orange,
+                     valuesB: nil, colorB: .clear)
+
+            // Compact live metrics
+            if let last = model.dnTelemetry.last {
+                Text(String(format: "desc %.1fHz · odor %.2f · eye L%.2f R%.2f",
+                            last.descHz, last.odor, model.leftEyeDrive, model.rightEyeDrive))
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            // Recent event log (state transitions, food, throw, obstacle hits)
+            VStack(alignment: .leading, spacing: 1) {
+                ForEach(Array(model.dnEventLog.suffix(5).enumerated()), id: \.offset) { _, line in
+                    Text(line)
+                        .font(.system(size: 9.5, design: .monospaced))
+                        .lineLimit(1)
+                        .foregroundStyle(.primary.opacity(0.85))
+                }
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: 320)
+        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+        .overlay(RoundedRectangle(cornerRadius: 14).stroke(Color.black.opacity(0.08), lineWidth: 1))
+    }
+
+    private func sparkRow(title: String, minV: Double, maxV: Double,
+                          threshA: Double, threshB: Double,
+                          valuesA: [Double], colorA: Color,
+                          valuesB: [Double]?, colorB: Color) -> some View {
+        HStack(spacing: 6) {
+            Text(title)
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                .frame(width: 54, alignment: .leading)
+            Canvas { ctx, size in
+                let span = max(0.001, maxV - minV)
+                func yFor(_ v: Double) -> CGFloat {
+                    let cl = max(minV, min(maxV, v))
+                    return size.height * (1.0 - CGFloat((cl - minV) / span))
+                }
+                // Enter / exit hysteresis guide lines
+                var guide = Path()
+                guide.move(to: CGPoint(x: 0, y: yFor(threshA)))
+                guide.addLine(to: CGPoint(x: size.width, y: yFor(threshA)))
+                guide.move(to: CGPoint(x: 0, y: yFor(threshB)))
+                guide.addLine(to: CGPoint(x: size.width, y: yFor(threshB)))
+                ctx.stroke(guide, with: .color(.gray.opacity(0.45)),
+                           style: StrokeStyle(lineWidth: 0.7, dash: [3, 3]))
+
+                func strokeLine(_ vals: [Double], _ col: Color) {
+                    guard vals.count > 1 else { return }
+                    var p = Path()
+                    for (i, v) in vals.enumerated() {
+                        let x = size.width * CGFloat(i) / CGFloat(max(1, vals.count - 1))
+                        let y = yFor(v)
+                        if i == 0 { p.move(to: CGPoint(x: x, y: y)) }
+                        else { p.addLine(to: CGPoint(x: x, y: y)) }
+                    }
+                    ctx.stroke(p, with: .color(col), lineWidth: 1.5)
+                }
+                strokeLine(valuesA, colorA)
+                if let vb = valuesB { strokeLine(vb, colorB) }
+            }
+            .frame(height: 22)
+            .background(Color.black.opacity(0.04), in: RoundedRectangle(cornerRadius: 4))
+        }
     }
 }

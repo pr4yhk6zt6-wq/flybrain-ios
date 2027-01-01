@@ -587,9 +587,9 @@ final class FlyWorld: @unchecked Sendable {
         addBox(0.25, 0.8 - 0.030, 0.57, 0.59, 0.8 - 0.020, 0.83, artCanvas, color: rgb(0.36, 0.53, 0.61), solid: false, name: "art_canvas")
         addBox(0.45, 0.8 - 0.038, 0.69, 0.54, 0.8 - 0.030, 0.78, artSun, color: rgb(0.93, 0.73, 0.36), solid: false, name: "art_sun")
 
-        // Area rug (flat visual, non-blocking)
-        addBox(-0.62, -0.46, 0.001, 0.30, 0.34, 0.003, rugBorder, color: rgb(0.48, 0.57, 0.50), solid: false, name: "rug_border")
-        addBox(-0.58, -0.42, 0.003, 0.26, 0.30, 0.005, rugFill, color: rgb(0.79, 0.71, 0.60), solid: false, name: "rug_fill")
+        // Area rug (kept thin in Z so it never buries the food dish at floorZ)
+        addBox(-0.62, -0.46, 0.0001, 0.30, 0.34, 0.0003, rugBorder, color: rgb(0.48, 0.57, 0.50), solid: false, name: "rug_border")
+        addBox(-0.58, -0.42, 0.0003, 0.26, 0.30, 0.0005, rugFill, color: rgb(0.79, 0.71, 0.60), solid: false, name: "rug_fill")
 
         // Side dining table (solid AABB so the fly collides and can't pass through!)
         let tx0: Float = -0.82, tx1: Float = -0.26, ty0: Float = -0.22, ty1: Float = 0.26, th: Float = 0.30
@@ -880,7 +880,7 @@ final class FlyWorld: @unchecked Sendable {
     func placeFood(at pos: SIMD3<Double>) {
         odorField.moveSource(to: pos)
         if let node = scene.rootNode.childNode(withName: "odor_source", recursively: true) {
-            node.position = SCNVector3(Float(pos.x), Float(pos.y), floorZ)
+            node.position = SCNVector3(Float(pos.x), Float(pos.y), floorZ + 0.004)
         }
     }
 
@@ -888,7 +888,7 @@ final class FlyWorld: @unchecked Sendable {
                                 z: Float) {
         let group = SCNNode()
         group.name = "odor_source"
-        group.position = SCNVector3(Float(source.x), Float(source.y), z)
+        group.position = SCNVector3(Float(source.x), Float(source.y), z + 0.004)
 
         // Subtle odor halo ring on the floor
         let halo = SCNCylinder(radius: 0.068, height: 0.0008)
