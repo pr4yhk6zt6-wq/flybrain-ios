@@ -529,13 +529,19 @@ final class WorldModel: ObservableObject {
     private var dnBaseZ: Double = 0
     private struct GFlyLegRig {
         let id: String
+        let legIndex: Int        // 0 = T1 (front), 1 = T2 (mid), 2 = T3 (hind)
         let swingIdx: Int
         let swingSign: Double
+        let coxaAbductIdx: Int?
+        let coxaTwistIdx: Int?
         let femurIdx: Int
         let femurLift: Double
         let femurUp: Double
+        let femurTwistIdx: Int?
         let tibiaIdx: Int
         let tibiaLift: Double
+        let tarsusIdx: Int?
+        let tarsusFlexSign: Double
         let offset: Double
         let left: Bool
     }
@@ -1315,15 +1321,32 @@ final class WorldModel: ObservableObject {
             let wTibia = cross(restAxis[tj], clawPos - tibiaPos)
             let tibiaLift = gflySign(dot(wTibia, coxaPos - clawPos))
 
+            let coxaAbductIdx = dnJointIndexByName["coxa_abduct_\(id)"]
+            let coxaTwistIdx = dnJointIndexByName["coxa_twist_\(id)"]
+            let femurTwistIdx = dnJointIndexByName["femur_twist_\(id)"]
+            let tarsusIdx = dnJointIndexByName["tarsus_\(id)"]
+            var tarsusFlexSign = 1.0
+            if let ti = tarsusIdx, ti < restAxis.count {
+                let wTarsus = cross(restAxis[ti], clawPos - tarsusPos)
+                tarsusFlexSign = gflySign(dot(wTarsus, Vec3(0, 0, -1)))
+            }
+            let legIndex = id.hasPrefix("T1") ? 0 : (id.hasPrefix("T2") ? 1 : 2)
+
             dnGFlyLegs.append(GFlyLegRig(
                 id: id,
+                legIndex: legIndex,
                 swingIdx: swingIdx,
                 swingSign: swingSign,
+                coxaAbductIdx: coxaAbductIdx,
+                coxaTwistIdx: coxaTwistIdx,
                 femurIdx: fj,
                 femurLift: femurLift,
                 femurUp: femurUp,
+                femurTwistIdx: femurTwistIdx,
                 tibiaIdx: tj,
                 tibiaLift: tibiaLift,
+                tarsusIdx: tarsusIdx,
+                tarsusFlexSign: tarsusFlexSign,
                 offset: spec.offset,
                 left: spec.left
             ))
@@ -1387,12 +1410,12 @@ final class WorldModel: ObservableObject {
         dnFeedBlend += (((!flying && feeding) ? 1.0 : 0.0) - dnFeedBlend) * blendRate
         let standBlend = max(0.0, 1.0 - max(dnFlightBlend, dnWalkBlend))
 
-        // GFly wing constants (measured on flybody's rig). The pose sheet
-        // nudges the folds additively and scales the stroke and rate.
+        // GFly wing constants (measured on flybody's rig).
+        // Use 6.5 Hz visual beat so wings read smoothly at 60 FPS instead of strobing/aliasing at 16 Hz.
         let foldYaw = 1.2 + tuningFoldYaw, foldPitch = -0.52 + tuningFoldPitch, foldRoll = 0.7 + tuningFoldRoll
         let strokeMean = -0.1, strokeAmp = 1.0 * tuningStrokeAmp
         let pitchMean = -0.07, pitchAmp = 0.7, rollMean = -0.2
-        let wingHz = 16.0 * tuningWingHz
+        let wingHz = 6.5 * tuningWingHz
         let swingFlip: Double = tuningFlipSwing ? -1.0 : 1.0
         let femurFlip: Double = tuningFlipFemur ? -1.0 : 1.0
         let tibiaFlip: Double = tuningFlipTibia ? -1.0 : 1.0
@@ -1402,10 +1425,28 @@ final class WorldModel: ObservableObject {
             dnWingPhase += clampedDt * wingHz * 2.0 * .pi
         }
 
-        // ---- coupled tripod CPG step (Kuramoto-style phase coupling) -------
-        let targetBias: [Double] = [0, .pi, 0, .pi, 0, .pi]
-        let baseFreq = 2.0 * .pi * (1.2 + 6.5 * speedNorm) * tuningHzScale
-        let coupling = 9.0
+        // ---- NeuroMechFly v2 speed-adaptive CPG (wave -> tetrapod -> tripod) ---
+        // Order: T1L, T2L, T3L, T1R, T2R, T3R
+        let waveBias: [Double] = [4.0 * .pi / 3.0, 2.0 * .pi / 3.0, 0.0, .pi / 3.0, 5.0 * .pi / 3.0, .pi]
+        let tetraBias: [Double] = [0.0, 2.0 * .pi / 3.0, 4.0 * .pi / 3.0, 2.0 * .pi / 3.0, 4.0 * .pi / 3.0, 0.0]
+        let tripodBias: [Double] = [0.0, .pi, 0.0, .pi, 0.0, .pi]
+        var targetBias = [Double](repeating: 0.0, count: 6)
+        if speedNorm < 0.45 {
+            let u = max(0.0, min(1.0, speedNorm / 0.45))
+            for i in 0..<6 {
+                let d = atan2(sin(tetraBias[i] - waveBias[i]), cos(tetraBias[i] - waveBias[i]))
+                targetBias[i] = waveBias[i] + d * u
+            }
+        } else {
+            let u = max(0.0, min(1.0, (speedNorm - 0.45) / 0.40))
+            for i in 0..<6 {
+                let d = atan2(sin(tripodBias[i] - tetraBias[i]), cos(tripodBias[i] - tetraBias[i]))
+                targetBias[i] = tetraBias[i] + d * u
+            }
+        }
+
+        let baseFreq = 2.0 * .pi * (1.1 + 5.2 * speedNorm) * tuningHzScale
+        let coupling = 9.5
         var dPhi = [Double](repeating: baseFreq, count: 6)
         for i in 0..<6 {
             for j in 0..<6 where i != j {
@@ -1421,21 +1462,22 @@ final class WorldModel: ObservableObject {
             }
             let isLeft = i < 3
             let inside = (isLeft && turnNorm > 0) || (!isLeft && turnNorm < 0)
-            let turnGain = inside ? (1.0 - 0.55 * abs(turnNorm)) : (1.0 + 0.18 * abs(turnNorm))
-            let targetAmp = dnWalkBlend * (0.24 + 0.20 * speedNorm) * turnGain * tuningAmpScale
+            let turnGain = inside ? (1.0 - 0.52 * abs(turnNorm)) : (1.0 + 0.16 * abs(turnNorm))
+            let targetAmp = dnWalkBlend * (0.22 + 0.22 * speedNorm) * turnGain * tuningAmpScale
             dnCPGAmps[i] += (targetAmp - dnCPGAmps[i]) * ampRate
         }
         dnGaitPhase = dnCPGPhases[0]
 
-        // Upright root pose (blended CoM bob + gentle flight bank/pitch)
-        let bobZ = (sin(dnAnimClock * 9.0) * 0.011) * dnFlightBlend
-            + (abs(sin(dnCPGPhases[0])) * 0.005 * dnWalkBlend)
-            + (sin(dnAnimClock * 3.0) * 0.0018 * standBlend)
+        // Upright root pose (natural slight forward tilt while walking, gentle CoM bob)
+        let bobZ = (sin(dnAnimClock * 8.0) * 0.010) * dnFlightBlend
+            + (abs(sin(dnCPGPhases[0])) * 0.0045 * dnWalkBlend)
+            + (sin(dnAnimClock * 2.4) * 0.0014 * standBlend)
         dyn.rootPos = Vec3(dnPos.x, dnPos.y, dnBaseZ + dnFlightAlt + bobZ)
 
-        let bankRoll = max(-0.16, min(0.16, -dnTurnRate * 0.08 * airBlend)) * dnFlightBlend
-        let pitchAngle = (0.14 * airBlend) * dnFlightBlend
-            - 0.06 * dnFeedBlend
+        let bankRoll = max(-0.18, min(0.18, -dnTurnRate * 0.09 * airBlend)) * dnFlightBlend
+        let pitchAngle = (0.16 * airBlend) * dnFlightBlend
+            + 0.03 * dnWalkBlend
+            - 0.07 * dnFeedBlend
             + 0.05 * dnGroomBlend
         let qYaw = Quat(cos(dnYaw * 0.5), 0, 0, sin(dnYaw * 0.5))
         let qPitch = Quat(cos(pitchAngle * 0.5), 0, sin(pitchAngle * 0.5), 0)
@@ -1455,66 +1497,102 @@ final class WorldModel: ObservableObject {
         if o > 0.001 && turnNorm != 0 {
             let outsideName = turnNorm > 0 ? "wing_yaw_right" : "wing_yaw_left"
             if let oi = dnJointIndexByName[outsideName], let cur = dnJointTargets[oi] {
-                dnJointTargets[oi] = cur * (1.0 + 0.15 * abs(turnNorm))
+                dnJointTargets[oi] = cur * (1.0 + 0.16 * abs(turnNorm))
             }
         }
         if o > 0.001 {
             setPairTarget("haltere_left", 0.18 * sin(p + .pi))
         }
 
-        // ---- blended legs (CPG walk + flight tuck + anterior grooming) -----
+        // ---- 7-DOF legs with real NeuroMechFly v2 T1/T2/T3 specialization ---
+        // Resting/stance biases derived from EPFL ball_flybody_clip.npz proportions
+        let stanceSwingBias: [Double] = [0.16, 0.0, -0.18]   // T1 forward, T2 lateral, T3 swept back
+        let stanceFemurCrouch: [Double] = [0.10, 0.14, 0.12]
+        let stanceTibiaCrouch: [Double] = [0.12, 0.16, 0.14]
         let duty = max(0.2, min(0.9, tuningDuty))
         let t = dnAnimClock + dnFidgetSeed
         for (idx, L) in dnGFlyLegs.enumerated() {
             let ci = min(5, idx)
+            let li = min(2, max(0, L.legIndex))
             var ph = dnCPGPhases[ci].truncatingRemainder(dividingBy: 2.0 * .pi)
             if ph < 0 { ph += 2.0 * .pi }
             let u = ph / (2.0 * .pi)
             let a = dnCPGAmps[ci]
-            let lift = (0.30 + 0.22 * speedNorm) * tuningLiftScale * dnWalkBlend
+            let legLiftScale: Double = li == 0 ? 1.15 : (li == 1 ? 0.92 : 1.0)
+            let lift = (0.30 + 0.24 * speedNorm) * legLiftScale * tuningLiftScale * dnWalkBlend
+
             let walkSwing: Double
             let walkUp: Double
+            let swingPhase: Double // 0 in stance, 0..1..0 in swing
             if u < duty {
                 let k = u / duty
-                walkSwing = a * (1.0 - 2.0 * k)
+                // Smooth raised-cosine retraction across stance (eliminates sharp robotic reversals)
+                walkSwing = a * cos(k * .pi)
                 walkUp = 0.0
+                swingPhase = 0.0
             } else {
                 let k = (u - duty) / (1.0 - duty)
-                walkSwing = a * (2.0 * k - 1.0)
-                walkUp = sin(k * .pi) * lift
+                walkSwing = -a * cos(k * .pi)
+                let arc = sin(k * .pi)
+                walkUp = arc * lift
+                swingPhase = arc
             }
 
-            let tuckFwd: Double = L.id.hasPrefix("T1") ? 0.45 : (L.id.hasPrefix("T3") ? -0.4 : 0.0)
+            let tuckFwd: Double = li == 0 ? 0.45 : (li == 2 ? -0.42 : 0.0)
             let flySwing = L.swingSign * tuckFwd * o
             let flyFemur = L.femurLift * 1.0 * o
-            let flyTibia = L.tibiaLift * 0.9 * o
+            let flyTibia = L.tibiaLift * 0.92 * o
 
-            var swing = L.swingSign * walkSwing * (1.0 - dnFlightBlend) + flySwing * dnFlightBlend
-            var femur = L.femurUp * walkUp * 0.6 * (1.0 - dnFlightBlend) + flyFemur * dnFlightBlend
-            var tibia = L.tibiaLift * walkUp * 0.8 * (1.0 - dnFlightBlend) + flyTibia * dnFlightBlend
+            let baseSwing = L.swingSign * (stanceSwingBias[li] * (1.0 - dnFlightBlend) + walkSwing * (1.0 - dnFlightBlend))
+            var swing = baseSwing + flySwing * dnFlightBlend
+            var femur = L.femurUp * (stanceFemurCrouch[li] * (1.0 - dnFlightBlend) + walkUp * 0.62 * (1.0 - dnFlightBlend))
+                + flyFemur * dnFlightBlend
+            var tibia = L.tibiaLift * (stanceTibiaCrouch[li] * (1.0 - dnFlightBlend) + walkUp * 0.85 * (1.0 - dnFlightBlend))
+                + flyTibia * dnFlightBlend
 
             // Smooth anterior T1 grooming blend (natural brushing rhythm, zero jitter)
             if L.id == "T1_left" && dnGroomBlend > 0.005 {
                 let up = 0.65 + 0.35 * abs(sin(dnAnimClock * 3.2))
                 let g = dnGroomBlend
-                swing = swing * (1.0 - g) + (L.swingSign * 0.45 * up) * g
-                femur = femur * (1.0 - g) + (L.femurUp * (0.65 * up + 0.10 * sin(t * 7.5) * up)) * g
-                tibia = tibia * (1.0 - g) + (L.tibiaLift * 1.0 * up) * g
+                swing = swing * (1.0 - g) + (L.swingSign * 0.48 * up) * g
+                femur = femur * (1.0 - g) + (L.femurUp * (0.68 * up + 0.10 * sin(t * 7.5) * up)) * g
+                tibia = tibia * (1.0 - g) + (L.tibiaLift * 1.05 * up) * g
             }
 
             dnJointTargets[L.swingIdx] = swingFlip * swing
             dnJointTargets[L.femurIdx] = femurFlip * femur
             dnJointTargets[L.tibiaIdx] = tibiaFlip * tibia
+
+            // Auxiliary 7-DOF leg joints: subtle coxa/femur roll + tarsal ground grip
+            if let ca = L.coxaAbductIdx {
+                let sideSign: Double = L.left ? 1.0 : -1.0
+                let spread = (li == 1 ? 0.08 : 0.04) * (1.0 - swingPhase) * (1.0 - dnFlightBlend)
+                dnJointTargets[ca] = sideSign * (spread + 0.06 * swingPhase * dnWalkBlend)
+            }
+            if let ct = L.coxaTwistIdx {
+                dnJointTargets[ct] = (L.left ? 1.0 : -1.0) * 0.05 * walkSwing
+            }
+            if let ft = L.femurTwistIdx {
+                dnJointTargets[ft] = (L.left ? 1.0 : -1.0) * 0.06 * swingPhase * dnWalkBlend
+            }
+            if let ti = L.tarsusIdx {
+                // Plantarflex slightly in stance for realistic flat footpad grip, curl softly in swing
+                let tarsusAngle = (0.14 * (1.0 - dnFlightBlend) + 0.22 * swingPhase * dnWalkBlend + 0.30 * o)
+                dnJointTargets[ti] = L.tarsusFlexSign * tarsusAngle
+            }
         }
 
-        // ---- antennae, head, and abdomen micro-motion (blended) ------------
-        setPairTarget("antenna_left", 0.15 * dnWalkBlend)
-        setPairTarget("antenna_abduct_left", (0.08 * sin(t * 1.1) + 0.04 * sin(t * 2.7)) * standBlend)
+        // ---- antennae, head (bilateral light tracking), and abdomen -------
+        let odorAmp = 1.0 + min(1.5, odorDrive * 2.2)
+        setPairTarget("antenna_left", 0.15 * dnWalkBlend + 0.08 * min(1.0, odorDrive))
+        setPairTarget("antenna_abduct_left", (0.08 * sin(t * 1.1 * odorAmp) + 0.04 * sin(t * 2.7)) * max(0.35, standBlend))
         if let ri = dnJointIndexByName["antenna_abduct_right"] {
-            dnJointTargets[ri] = (0.08 * sin(t * 0.95 + 2.0)) * standBlend * (dnMirrorSign["antenna_abduct_right"] ?? 1.0)
+            dnJointTargets[ri] = (0.08 * sin(t * 0.95 * odorAmp + 2.0)) * max(0.35, standBlend) * (dnMirrorSign["antenna_abduct_right"] ?? 1.0)
         }
+        // Subtle head orientation toward brighter eye (natural phototactic gaze)
+        let lightBias = max(-0.18, min(0.18, (leftEyeDrive - rightEyeDrive) * 0.85))
         if let hi = dnJointIndexByName["head_twist"] {
-            dnJointTargets[hi] = 0.08 * sin(t * 0.6) * standBlend
+            dnJointTargets[hi] = lightBias + 0.06 * sin(t * 0.6) * standBlend
         }
         if let hi = dnJointIndexByName["head_abduct"] {
             dnJointTargets[hi] = (-0.14 * dnFeedBlend) + (0.03 * sin(t * 0.8 + 1.0) * standBlend)
@@ -1523,13 +1601,13 @@ final class WorldModel: ObservableObject {
             let name = (i == 1) ? "abdomen" : "abdomen_\(i)"
             if let ai = dnJointIndexByName[name] {
                 dnJointTargets[ai] = 0.025 * sin(dnCPGPhases[0] * 2.0) * dnWalkBlend
-                    + 0.018 * sin(t * 2.8 + Double(i) * 0.3) * standBlend
+                    + 0.018 * sin(t * 2.6 + Double(i) * 0.35) * standBlend
             }
         }
 
         // Smooth joint easing for ALL joints (including wings/halteres so takeoff/landing never teleports)
         let bodyEase = min(1.0, clampedDt * 12.0)
-        let wingEase = min(1.0, clampedDt * 18.0)
+        let wingEase = min(1.0, clampedDt * 20.0)
         for i in 0..<min(dyn.nj, dyn.q.count) {
             let want = dnJointTargets[i] ?? 0.0
             let isWing = i < dnJointIsWing.count ? dnJointIsWing[i] : false
