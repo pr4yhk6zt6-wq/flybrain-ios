@@ -125,6 +125,14 @@ final class SimulationEngine {
     private(set) var groupSizes: [Int] = []
     /// Smoothed firing rate per group, in Hz. Read by the body every frame.
     private(set) var groupRatesHz: [Float] = []
+    /// Heavily low-pass filtered firing rate per group (in Hz) that integrates
+    /// over many completed GPU updates so a single spike in a 1 ms step cannot
+    /// cause sudden twitching in the DN body controller.
+    private(set) var groupRatesSmoothHz: [Float] = []
+    /// Monotonically incremented each time `harvestGroupRates` completes on the GPU.
+    /// Consumers can compare this against their last-seen value to avoid reading
+    /// stale or half-updated buffers before a command buffer finishes.
+    private(set) var rateUpdateGeneration: Int = 0
     private var groupIndexCount = 0
 
     /// The GPU's own tally of group-member spikes, summed over every step of
@@ -245,6 +253,7 @@ final class SimulationEngine {
             .filter { $0.element.hasPrefix("pool:") }.map { $0.offset }
         groupSizes = groups.map { $0.count }
         groupRatesHz = [Float](repeating: 0, count: groups.count)
+        groupRatesSmoothHz = [Float](repeating: 0, count: groups.count)
         groupIndexCount = connectome.groupIndexCount
         do {
             let r = groupRanges.contents().assumingMemoryBound(to: UInt32.self)
@@ -537,6 +546,12 @@ final class SimulationEngine {
         return groupRatesHz[i]
     }
 
+    /// Heavily smoothed firing rate of a named population, in Hz (muscle-like integration).
+    func groupRateSmooth(_ name: String) -> Float {
+        guard let i = groupNames.firstIndex(of: name), i < groupRatesSmoothHz.count else { return 0 }
+        return groupRatesSmoothHz[i]
+    }
+
     private func harvestGroupRates(steps: Int) {
         guard !groupNames.isEmpty else { return }
         let c = groupCounts.contents().assumingMemoryBound(to: UInt32.self)
@@ -550,11 +565,18 @@ final class SimulationEngine {
             // Light smoothing: the body should respond to a rate, not to the
             // frame-to-frame jitter of a few hundred neurons.
             groupRatesHz[i] += (hz - groupRatesHz[i]) * 0.35
+            // Clamped + slower muscle-like integration so 1-step spikes in tiny
+            // motor pools (6-12 cells) do not blow out continuous locomotion.
+            let clampedHz = min(hz, 250.0)
+            if i < groupRatesSmoothHz.count {
+                groupRatesSmoothHz[i] += (clampedHz - groupRatesSmoothHz[i]) * 0.08
+            }
             sum += Int(c[i])
         }
         for i in poolGroupIndices { pools += Int(c[i]) }
         groupSpikeSum = sum
         poolSpikeSum = pools
+        rateUpdateGeneration &+= 1
     }
 
     private func harvestStats(steps: Int) {

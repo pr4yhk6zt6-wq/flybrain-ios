@@ -156,13 +156,15 @@ struct RoomObstacle {
 }
 
 final class FlyWorld: @unchecked Sendable {
-    /// 5x scale room so the fly looks realistically small inside the room while
-    /// remaining easy to inspect with the orbit camera.
-    static let roomScale: Float = 5.0
+    /// Natural sunlit glass terrarium dimensions: spacious for walking and flight
+    /// while keeping rich moss, stone, twig, and ripe-fruit landmarks in view.
+    static let roomScale: Float = 3.2
     static let roomHalfW: Float = 1.00 * roomScale
-    static let roomHalfD: Float = 0.80 * roomScale
-    static let roomHeight: Float = 1.12 * roomScale
+    static let roomHalfD: Float = 1.00 * roomScale
+    static let roomHeight: Float = 1.15 * roomScale
     private(set) var roomObstacles: [RoomObstacle] = []
+    /// All ripe fruit stations in the terrarium (index 0 is the movable primary dish).
+    private(set) var foodStations: [SIMD3<Double>] = []
     var worldFloorZ: Float { floorZ }
 
     let manifest: WorldManifest
@@ -324,7 +326,9 @@ final class FlyWorld: @unchecked Sendable {
             partOf.append(geom.part ?? nodes.count - 1)
         }
 
-        self.roomObstacles = FlyWorld.dress(scene: scene, floorZ: floorZ)
+        let built = FlyWorld.dress(scene: scene, floorZ: floorZ)
+        self.roomObstacles = built.obstacles
+        self.foodStations = [odorField.source] + built.extraFoods
         FlyWorld.markOdor(in: scene, at: odorField.source, z: floorZ)
         apply(frame: 0)
     }
@@ -425,60 +429,61 @@ final class FlyWorld: @unchecked Sendable {
     /// screen at some angles and the background fills it at others, so the
     /// screen swaps between grey and white and the ground stops reading as
     /// ground. That is the other thing IMG_2715's screenshot was asked about.
-    private static func dress(scene: SCNScene, floorZ: Float) -> [RoomObstacle] {
-        // Use SCNPlane (native XY plane, +Z normal) instead of SCNFloor (which
-        // defaults to Y-up and stood up vertically like a grey wall cutting the
-        // fly and the world in half). Sit 0.001 below the grid to prevent z-fighting.
-        // Closed room v5 supplies its own full 10x8 wooden floor (`room_floor`),
-        // so omit the legacy 4x4 grey plane to prevent z-fighting/obscuring it.
-        let grid = FlyWorld.grid(extent: 0.6, step: 0.027, z: floorZ + 0.002)
+    private static func dress(scene: SCNScene, floorZ: Float) -> (obstacles: [RoomObstacle], extraFoods: [SIMD3<Double>]) {
+        // Subtle fine reference grid sitting just above the soil bed so scale reads clearly.
+        let grid = FlyWorld.grid(extent: 0.6, step: 0.04, z: floorZ + 0.0025)
+        if let mat = grid.geometry?.firstMaterial {
+            mat.diffuse.contents = UIColor(red: 0.28, green: 0.36, blue: 0.24, alpha: 0.22)
+        }
         scene.rootNode.addChildNode(grid)
 
+        // Warm dappled sunlight coming through the terrarium's sunlit glass side
         let key = SCNNode()
         key.light = SCNLight()
         key.light?.type = .directional
-        key.light?.intensity = 1300
-        key.light?.color = UIColor(red: 1.0, green: 0.97, blue: 0.91, alpha: 1)
-        key.position = SCNVector3(0.35, -0.6, 0.9)
+        key.light?.intensity = 1450
+        key.light?.color = UIColor(red: 1.0, green: 0.96, blue: 0.86, alpha: 1)
+        key.position = SCNVector3(-0.9, -0.5, 1.4)
         scene.rootNode.addChildNode(key)
 
+        // Soft sky bounce from opposite canopy side
         let fill = SCNNode()
         fill.light = SCNLight()
         fill.light?.type = .directional
-        fill.light?.intensity = 380
-        fill.light?.color = UIColor(red: 0.82, green: 0.88, blue: 1.0,
-                                    alpha: 1)
-        fill.position = SCNVector3(-0.5, 0.5, 0.2)
+        fill.light?.intensity = 420
+        fill.light?.color = UIColor(red: 0.78, green: 0.90, blue: 0.86, alpha: 1)
+        fill.position = SCNVector3(0.8, 0.7, 0.6)
         scene.rootNode.addChildNode(fill)
 
+        // Gentle warm botanical ambient light
         let ambient = SCNNode()
         ambient.light = SCNLight()
         ambient.light?.type = .ambient
-        ambient.light?.intensity = 400
-        ambient.light?.color = UIColor.white
+        ambient.light?.intensity = 420
+        ambient.light?.color = UIColor(red: 0.96, green: 0.98, blue: 0.94, alpha: 1)
         scene.rootNode.addChildNode(ambient)
 
-        scene.background.contents = UIColor(red: 0.965, green: 0.957,
-                                            blue: 0.949, alpha: 1)
+        // Sunlit warm greenhouse backdrop outside the glass walls
+        scene.background.contents = UIColor(red: 0.91, green: 0.94, blue: 0.90, alpha: 1)
         return FlyWorld.dressTerrariumRim(in: scene, z: floorZ)
     }
 
-    /// Lightweight perimeter landmarks (moss tufts, pebbles, glass dome ring)
-    /// placed cleanly outside the 0.6 cm walking grid so nothing crowds the
-    /// animal while grounding the world visually (item 18).
-    /// Native Z-up enclosed cozy room (4 walls + floor + ceiling + furniture)
-    /// built with pure SceneKit primitives so zero external GLB loader is needed.
-    /// Walls & ceiling use inward-facing single-sided planes so orbiting outside
-    /// sees cleanly inside while the fly stays enclosed within the room bounds.
-    private static func dressTerrariumRim(in scene: SCNScene, z: Float) -> [RoomObstacle] {
-        let room = SCNNode()
-        room.name = "closed_room_v5"
+    /// Natural sunlit botanical glass terrarium (`terrarium_v6`):
+    /// soil & moss ground patches, river stones, branching climbing twigs/perches,
+    /// layered moss mounds & fern foliage, dappled sunlight skylight, and multiple
+    /// ripe fruit stations. Every solid shape is registered in `obstacles` so
+    /// SceneKit rendering, collision, and pure-math compound-eye raycasting share
+    /// a single source of truth.
+    private static func dressTerrariumRim(in scene: SCNScene, z: Float) -> (obstacles: [RoomObstacle], extraFoods: [SIMD3<Double>]) {
+        let terrarium = SCNNode()
+        terrarium.name = "terrarium_v6"
         var obstacles: [RoomObstacle] = []
+        var extraFoods: [SIMD3<Double>] = []
 
         let S: Float = FlyWorld.roomScale
-        let W: Float = 2.00 * S   // X width (10.0)
-        let D: Float = 1.60 * S   // Y depth (8.0)
-        let H: Float = 1.12 * S   // Z ceiling height (5.6)
+        let W: Float = 2.00 * S
+        let D: Float = 2.00 * S
+        let H: Float = 1.15 * S
         let hx = W * 0.5
         let hy = D * 0.5
 
@@ -488,7 +493,8 @@ final class FlyWorld: @unchecked Sendable {
                          UInt8(clamping: Int(b * 255)))
         }
 
-        func mat(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0, rough: CGFloat = 0.85, doubleSided: Bool = false) -> SCNMaterial {
+        func mat(_ r: CGFloat, _ g: CGFloat, _ b: CGFloat, _ a: CGFloat = 1.0,
+                 rough: CGFloat = 0.88, doubleSided: Bool = false) -> SCNMaterial {
             let m = SCNMaterial()
             m.diffuse.contents = UIColor(red: r, green: g, blue: b, alpha: a)
             m.roughness.contents = rough
@@ -496,15 +502,24 @@ final class FlyWorld: @unchecked Sendable {
             return m
         }
 
-        func addBox(_ x0: Float, _ y0: Float, _ z0: Float, _ x1: Float, _ y1: Float, _ z1: Float, _ m: SCNMaterial, color: SIMD3<UInt8>, solid: Bool = true, name: String = "") {
+        func addBox(_ x0: Float, _ y0: Float, _ z0: Float,
+                    _ x1: Float, _ y1: Float, _ z1: Float,
+                    _ m: SCNMaterial,
+                    color: SIMD3<UInt8>,
+                    chamfer: CGFloat = 0,
+                    solid: Bool = true,
+                    name: String = "") {
             let sx0 = x0 * S, sy0 = y0 * S, sz0 = z0 * S
             let sx1 = x1 * S, sy1 = y1 * S, sz1 = z1 * S
-            let g = SCNBox(width: CGFloat(sx1 - sx0), height: CGFloat(sy1 - sy0), length: CGFloat(sz1 - sz0), chamferRadius: 0)
+            let g = SCNBox(width: CGFloat(sx1 - sx0),
+                           height: CGFloat(sy1 - sy0),
+                           length: CGFloat(sz1 - sz0),
+                           chamferRadius: chamfer * CGFloat(S))
             g.materials = [m]
             let n = SCNNode(geometry: g)
             n.name = name
             n.position = SCNVector3((sx0 + sx1) * 0.5, (sy0 + sy1) * 0.5, z + (sz0 + sz1) * 0.5)
-            room.addChildNode(n)
+            terrarium.addChildNode(n)
             obstacles.append(RoomObstacle(
                 name: name,
                 min: SIMD3<Float>(sx0, sy0, z + sz0),
@@ -521,120 +536,158 @@ final class FlyWorld: @unchecked Sendable {
             n.name = name
             n.position = pos
             n.eulerAngles = euler
-            room.addChildNode(n)
+            terrarium.addChildNode(n)
         }
 
-        // Warm palette matching our v4/v5 preview
-        let floorMat   = mat(0.66, 0.50, 0.34, 1.0, rough: 0.90)
-        let wallCream  = mat(0.91, 0.89, 0.84, 1.0, rough: 0.92)
-        let wallSage   = mat(0.71, 0.78, 0.72, 1.0, rough: 0.92)
-        let wallSide   = mat(0.88, 0.85, 0.80, 1.0, rough: 0.92)
-        let ceilMat    = mat(0.96, 0.95, 0.92, 1.0, rough: 0.95)
-        let trimMat    = mat(0.47, 0.36, 0.26, 1.0, rough: 0.80)
-        let winFrame   = mat(0.38, 0.28, 0.20, 1.0, rough: 0.75)
-        let winGlass   = mat(0.62, 0.83, 0.96, 0.55, rough: 0.15, doubleSided: true)
-        let rugBorder  = mat(0.48, 0.57, 0.50, 1.0, rough: 0.95)
-        let rugFill    = mat(0.79, 0.71, 0.60, 1.0, rough: 0.95)
-        let tableWood  = mat(0.52, 0.36, 0.23, 1.0, rough: 0.72)
-        let tableDark  = mat(0.32, 0.23, 0.15, 1.0, rough: 0.78)
-        let counterB   = mat(0.89, 0.90, 0.88, 1.0, rough: 0.65)
-        let counterT   = mat(0.42, 0.45, 0.46, 1.0, rough: 0.45)
-        let sinkMetal  = mat(0.74, 0.77, 0.79, 1.0, rough: 0.28)
-        let potMat     = mat(0.71, 0.42, 0.28, 1.0, rough: 0.88)
-        let leafDark   = mat(0.31, 0.53, 0.29, 1.0, rough: 0.85)
-        let leafLight  = mat(0.41, 0.64, 0.35, 1.0, rough: 0.85)
-        let artFrame   = mat(0.31, 0.23, 0.16, 1.0, rough: 0.78)
-        let artCanvas  = mat(0.36, 0.53, 0.61, 1.0, rough: 0.85)
-        let artSun     = mat(0.93, 0.73, 0.36, 1.0, rough: 0.70)
-        let doorMat    = mat(0.53, 0.38, 0.26, 1.0, rough: 0.75)
-        let knobMat    = mat(0.85, 0.73, 0.38, 1.0, rough: 0.25)
-        let cordMat    = mat(0.19, 0.20, 0.23, 1.0, rough: 0.80)
-        let shadeMat   = mat(0.93, 0.73, 0.42, 1.0, rough: 0.65)
-        let bulbMat    = mat(1.00, 0.97, 0.80, 1.0, rough: 0.20)
-        bulbMat.emission.contents = UIColor(red: 1.0, green: 0.94, blue: 0.72, alpha: 1.0)
+        // Botanical palette
+        let soilMat      = mat(0.29, 0.22, 0.16, 1.0, rough: 0.96)
+        let soilWarmMat  = mat(0.36, 0.27, 0.19, 1.0, rough: 0.95)
+        let mossDeepMat  = mat(0.22, 0.42, 0.20, 1.0, rough: 0.95)
+        let mossBrightMat = mat(0.34, 0.55, 0.25, 1.0, rough: 0.94)
+        let mossSageMat  = mat(0.41, 0.56, 0.33, 1.0, rough: 0.94)
+        let stoneDarkMat = mat(0.42, 0.43, 0.41, 1.0, rough: 0.85)
+        let stoneWarmMat = mat(0.57, 0.54, 0.48, 1.0, rough: 0.86)
+        let barkDarkMat  = mat(0.37, 0.26, 0.18, 1.0, rough: 0.90)
+        let barkWarmMat  = mat(0.48, 0.35, 0.24, 1.0, rough: 0.88)
+        let fernDarkMat  = mat(0.19, 0.44, 0.22, 1.0, rough: 0.82)
+        let fernLightMat = mat(0.31, 0.58, 0.27, 1.0, rough: 0.80)
+        let frameWoodMat = mat(0.33, 0.24, 0.17, 1.0, rough: 0.72)
+        let brassMat     = mat(0.76, 0.64, 0.38, 1.0, rough: 0.32)
+        let glassMat     = mat(0.84, 0.94, 0.92, 0.16, rough: 0.08, doubleSided: false)
+        let sunGlassMat  = mat(0.98, 0.96, 0.82, 0.30, rough: 0.10, doubleSided: false)
+        sunGlassMat.emission.contents = UIColor(red: 1.0, green: 0.96, blue: 0.82, alpha: 0.28)
+        let sunPatchMat  = mat(0.56, 0.68, 0.38, 0.26, rough: 0.95)
+        sunPatchMat.lightingModel = .constant
 
-        // Floor (facing +Z upward) & Ceiling (facing -Z downward)
-        addWall(w: W, h: D, pos: SCNVector3(0, 0, z - 0.004), euler: SCNVector3(0, 0, 0), m: floorMat, name: "room_floor")
-        addWall(w: W, h: D, pos: SCNVector3(0, 0, z + H), euler: SCNVector3(Float.pi, 0, 0), m: ceilMat, name: "room_ceiling")
+        // Soil substrate floor & subtle sunlit glass enclosure (inward-facing one-way panes)
+        addWall(w: W, h: D, pos: SCNVector3(0, 0, z - 0.004), euler: SCNVector3(0, 0, 0), m: soilMat, name: "terrarium_floor")
+        addWall(w: W, h: D, pos: SCNVector3(0, 0, z + H), euler: SCNVector3(Float.pi, 0, 0), m: sunGlassMat, name: "terrarium_skylight")
 
-        // 4 inward-facing one-way walls
-        addWall(w: W, h: H, pos: SCNVector3(0, hy, z + H * 0.5), euler: SCNVector3(Float.pi / 2, 0, 0), m: wallSage, name: "room_wall_back")
-        addWall(w: W, h: H, pos: SCNVector3(0, -hy, z + H * 0.5), euler: SCNVector3(-Float.pi / 2, 0, 0), m: wallCream, name: "room_wall_front")
-        addWall(w: D, h: H, pos: SCNVector3(-hx, 0, z + H * 0.5), euler: SCNVector3(0, Float.pi / 2, 0), m: wallSide, name: "room_wall_left")
-        addWall(w: D, h: H, pos: SCNVector3(hx, 0, z + H * 0.5), euler: SCNVector3(0, -Float.pi / 2, 0), m: wallSide, name: "room_wall_right")
+        addWall(w: W, h: H, pos: SCNVector3(0, hy, z + H * 0.5), euler: SCNVector3(Float.pi / 2, 0, 0), m: glassMat, name: "glass_back")
+        addWall(w: W, h: H, pos: SCNVector3(0, -hy, z + H * 0.5), euler: SCNVector3(-Float.pi / 2, 0, 0), m: glassMat, name: "glass_front")
+        addWall(w: D, h: H, pos: SCNVector3(-hx, 0, z + H * 0.5), euler: SCNVector3(0, Float.pi / 2, 0), m: sunGlassMat, name: "glass_left_sun")
+        addWall(w: D, h: H, pos: SCNVector3(hx, 0, z + H * 0.5), euler: SCNVector3(0, -Float.pi / 2, 0), m: glassMat, name: "glass_right")
 
-        // Baseboards
-        let bh: Float = 0.044
-        let bt: Float = 0.016
-        addBox(-1.0 + bt, 0.8 - bt, 0.001, 1.0 - bt, 0.8 - 0.001, bh, trimMat, color: rgb(0.47, 0.36, 0.26), solid: false, name: "bb_back")
-        addBox(-1.0 + bt, -0.8 + 0.001, 0.001, 1.0 - bt, -0.8 + bt, bh, trimMat, color: rgb(0.47, 0.36, 0.26), solid: false, name: "bb_front")
-        addBox(-1.0 + 0.001, -0.8 + bt, 0.001, -1.0 + bt, 0.8 - bt, bh, trimMat, color: rgb(0.47, 0.36, 0.26), solid: false, name: "bb_left")
-        addBox(1.0 - bt, -0.8 + bt, 0.001, 1.0 - 0.001, 0.8 - bt, bh, trimMat, color: rgb(0.47, 0.36, 0.26), solid: false, name: "bb_right")
+        // Subtle wooden tray rim & brass corner posts (frames the terrarium beautifully)
+        let rimH: Float = 0.055
+        let rimT: Float = 0.024
+        addBox(-1.0, 1.0 - rimT, 0.0, 1.0, 1.0, rimH, frameWoodMat, color: rgb(0.33, 0.24, 0.17), solid: false, name: "rim_back")
+        addBox(-1.0, -1.0, 0.0, 1.0, -1.0 + rimT, rimH, frameWoodMat, color: rgb(0.33, 0.24, 0.17), solid: false, name: "rim_front")
+        addBox(-1.0, -1.0 + rimT, 0.0, -1.0 + rimT, 1.0 - rimT, rimH, frameWoodMat, color: rgb(0.33, 0.24, 0.17), solid: false, name: "rim_left")
+        addBox(1.0 - rimT, -1.0 + rimT, 0.0, 1.0, 1.0 - rimT, rimH, frameWoodMat, color: rgb(0.33, 0.24, 0.17), solid: false, name: "rim_right")
 
-        // Closed window on left wall (-X)
-        addWall(w: 0.68 * S, h: 0.46 * S, pos: SCNVector3(-hx + 0.008 * S, 0, z + 0.63 * S), euler: SCNVector3(0, Float.pi / 2, 0), m: winGlass, name: "window_glass")
-        addBox(-1.0 + 0.012, -0.36, 0.38, -1.0 + 0.032, 0.36, 0.40, winFrame, color: rgb(0.38, 0.28, 0.20), solid: false, name: "win_bot")
-        addBox(-1.0 + 0.012, -0.36, 0.86, -1.0 + 0.032, 0.36, 0.88, winFrame, color: rgb(0.38, 0.28, 0.20), solid: false, name: "win_top")
-        addBox(-1.0 + 0.012, -0.36, 0.40, -1.0 + 0.032, -0.34, 0.86, winFrame, color: rgb(0.38, 0.28, 0.20), solid: false, name: "win_l")
-        addBox(-1.0 + 0.012, 0.34, 0.40, -1.0 + 0.032, 0.36, 0.86, winFrame, color: rgb(0.38, 0.28, 0.20), solid: false, name: "win_r")
+        let postT: Float = 0.018
+        for (px, py, nm) in [
+            (-1.0, -1.0, "post_fl"), (1.0 - postT, -1.0, "post_fr"),
+            (-1.0, 1.0 - postT, "post_bl"), (1.0 - postT, 1.0 - postT, "post_br")
+        ] {
+            addBox(px, py, rimH, px + postT, py + postT, 1.15, brassMat, color: rgb(0.76, 0.64, 0.38), solid: false, name: nm)
+        }
+        // Top rim frame
+        addBox(-1.0, 1.0 - postT, 1.13, 1.0, 1.0, 1.15, brassMat, color: rgb(0.76, 0.64, 0.38), solid: false, name: "top_back")
+        addBox(-1.0, -1.0, 1.13, 1.0, -1.0 + postT, 1.15, brassMat, color: rgb(0.76, 0.64, 0.38), solid: false, name: "top_front")
+        addBox(-1.0, -1.0, 1.13, -1.0 + postT, 1.0, 1.15, brassMat, color: rgb(0.76, 0.64, 0.38), solid: false, name: "top_left")
+        addBox(1.0 - postT, -1.0, 1.13, 1.0, 1.0, 1.15, brassMat, color: rgb(0.76, 0.64, 0.38), solid: false, name: "top_right")
 
-        // Closed door on right wall (+X)
-        addBox(1.0 - 0.020, -0.18, 0.002, 1.0 - 0.002, 0.18, 0.82, doorMat, color: rgb(0.53, 0.38, 0.26), solid: false, name: "room_door")
-        addBox(1.0 - 0.040, -0.14, 0.38, 1.0 - 0.020, -0.11, 0.42, knobMat, color: rgb(0.85, 0.73, 0.38), solid: false, name: "door_knob")
+        // Organic soil & moss carpet patches (very thin so the fly walks cleanly over them)
+        addBox(-0.92, -0.88, 0.0001, 0.25, 0.35, 0.0004, mossDeepMat, color: rgb(0.22, 0.42, 0.20), solid: false, name: "moss_carpet_sw")
+        addBox(-0.35, 0.15, 0.0001, 0.88, 0.90, 0.0004, mossBrightMat, color: rgb(0.34, 0.55, 0.25), solid: false, name: "moss_carpet_ne")
+        addBox(0.20, -0.86, 0.0001, 0.86, -0.05, 0.0004, soilWarmMat, color: rgb(0.36, 0.27, 0.19), solid: false, name: "soil_patch_se")
+        addBox(-0.78, 0.28, 0.0001, -0.10, 0.86, 0.0004, mossSageMat, color: rgb(0.41, 0.56, 0.33), solid: false, name: "moss_carpet_nw")
+        addBox(-0.18, -0.26, 0.0002, 0.42, 0.18, 0.0005, mossBrightMat, color: rgb(0.34, 0.55, 0.25), solid: false, name: "moss_spawn_ring")
 
-        // Wall art on back wall (+Y)
-        addBox(0.22, 0.8 - 0.020, 0.54, 0.62, 0.8 - 0.004, 0.86, artFrame, color: rgb(0.31, 0.23, 0.16), solid: false, name: "art_frame")
-        addBox(0.25, 0.8 - 0.030, 0.57, 0.59, 0.8 - 0.020, 0.83, artCanvas, color: rgb(0.36, 0.53, 0.61), solid: false, name: "art_canvas")
-        addBox(0.45, 0.8 - 0.038, 0.69, 0.54, 0.8 - 0.030, 0.78, artSun, color: rgb(0.93, 0.73, 0.36), solid: false, name: "art_sun")
+        // Dappled sunlight pools cast across the terrarium floor
+        addBox(-0.68, -0.35, 0.0006, -0.15, 0.25, 0.0008, sunPatchMat, color: rgb(0.56, 0.68, 0.38), solid: false, name: "sun_pool_1")
+        addBox(0.08, -0.05, 0.0006, 0.52, 0.46, 0.0008, sunPatchMat, color: rgb(0.56, 0.68, 0.38), solid: false, name: "sun_pool_2")
 
-        // Area rug (kept thin in Z so it never buries the food dish at floorZ)
-        addBox(-0.62, -0.46, 0.0001, 0.30, 0.34, 0.0003, rugBorder, color: rgb(0.48, 0.57, 0.50), solid: false, name: "rug_border")
-        addBox(-0.58, -0.42, 0.0003, 0.26, 0.30, 0.0005, rugFill, color: rgb(0.79, 0.71, 0.60), solid: false, name: "rug_fill")
+        // River stones & pebbles (solid, rounded with chamfer, perchable)
+        addBox(-0.68, 0.38, 0.001, -0.32, 0.72, 0.145, stoneDarkMat, color: rgb(0.42, 0.43, 0.41), chamfer: 0.045, solid: true, name: "stone_boulder_nw")
+        addBox(-0.42, 0.56, 0.001, -0.16, 0.78, 0.088, stoneWarmMat, color: rgb(0.57, 0.54, 0.48), chamfer: 0.030, solid: true, name: "stone_flat_nw")
+        addBox(0.48, -0.66, 0.001, 0.80, -0.34, 0.120, stoneWarmMat, color: rgb(0.57, 0.54, 0.48), chamfer: 0.038, solid: true, name: "stone_river_se")
+        addBox(0.34, -0.78, 0.001, 0.52, -0.58, 0.062, stoneDarkMat, color: rgb(0.42, 0.43, 0.41), chamfer: 0.022, solid: true, name: "pebble_se")
+        addBox(-0.66, -0.58, 0.001, -0.46, -0.40, 0.072, stoneWarmMat, color: rgb(0.57, 0.54, 0.48), chamfer: 0.024, solid: true, name: "pebble_sw")
+        addBox(0.62, 0.18, 0.001, 0.82, 0.38, 0.092, stoneDarkMat, color: rgb(0.42, 0.43, 0.41), chamfer: 0.028, solid: true, name: "pebble_e")
 
-        // Side dining table (solid AABB so the fly collides and can't pass through!)
-        let tx0: Float = -0.82, tx1: Float = -0.26, ty0: Float = -0.22, ty1: Float = 0.26, th: Float = 0.30
-        addBox(tx0, ty0, th - 0.022, tx1, ty1, th, tableWood, color: rgb(0.52, 0.36, 0.23), solid: true, name: "table_top")
-        for (lx, ly) in [(tx0 + 0.02, ty0 + 0.02), (tx0 + 0.02, ty1 - 0.045), (tx1 - 0.045, ty0 + 0.02), (tx1 - 0.045, ty1 - 0.045)] {
-            addBox(lx, ly, 0.005, lx + 0.025, ly + 0.025, th - 0.022, tableDark, color: rgb(0.32, 0.23, 0.15), solid: true, name: "table_leg")
+        // Moss mounds (soft raised cushions around stones)
+        addBox(-0.84, 0.16, 0.001, -0.52, 0.46, 0.082, mossBrightMat, color: rgb(0.34, 0.55, 0.25), chamfer: 0.032, solid: true, name: "moss_mound_w")
+        addBox(0.36, 0.44, 0.001, 0.82, 0.84, 0.115, mossDeepMat, color: rgb(0.22, 0.42, 0.20), chamfer: 0.042, solid: true, name: "moss_mound_ne")
+
+        // Climbing driftwood & branching twigs (elevated perches the fly can land on)
+        addBox(-0.76, -0.18, 0.002, -0.58, -0.02, 0.38, barkDarkMat, color: rgb(0.37, 0.26, 0.18), chamfer: 0.025, solid: true, name: "twig_trunk_w")
+        addBox(-0.64, -0.14, 0.22, -0.18, -0.04, 0.29, barkWarmMat, color: rgb(0.48, 0.35, 0.24), chamfer: 0.022, solid: true, name: "twig_perch_mid")
+        addBox(-0.62, -0.06, 0.34, -0.26, 0.18, 0.40, barkWarmMat, color: rgb(0.48, 0.35, 0.24), chamfer: 0.020, solid: true, name: "twig_branch_upper")
+
+        // Second low fallen branch on the east side
+        addBox(0.18, 0.52, 0.002, 0.72, 0.62, 0.075, barkDarkMat, color: rgb(0.37, 0.26, 0.18), chamfer: 0.022, solid: true, name: "driftwood_log_ne")
+
+        // Fern / botanical foliage clusters (high visual contrast for compound eyes)
+        addBox(0.56, 0.54, 0.11, 0.88, 0.86, 0.28, fernDarkMat, color: rgb(0.19, 0.44, 0.22), chamfer: 0.035, solid: true, name: "fern_base_ne")
+        addBox(0.62, 0.60, 0.28, 0.84, 0.82, 0.44, fernLightMat, color: rgb(0.31, 0.58, 0.27), chamfer: 0.030, solid: true, name: "fern_crown_ne")
+        addBox(-0.88, -0.82, 0.002, -0.60, -0.54, 0.19, fernDarkMat, color: rgb(0.19, 0.44, 0.22), chamfer: 0.030, solid: true, name: "fern_base_sw")
+        addBox(-0.82, -0.76, 0.19, -0.66, -0.60, 0.31, fernLightMat, color: rgb(0.31, 0.58, 0.27), chamfer: 0.025, solid: true, name: "fern_crown_sw")
+
+        // Ripe fruit stations (extra odor + high-contrast visual foraging targets)
+        func addFruitStation(x: Float, y: Float, zOff: Float,
+                             radius: CGFloat, color: UIColor,
+                             name: String) {
+            let fruitPos = SCNVector3(x * S, y * S, z + zOff * S + Float(radius))
+            let leafPad = SCNCylinder(radius: radius * 1.65, height: 0.004)
+            let padMat = mat(0.28, 0.49, 0.23, 0.95, rough: 0.90)
+            leafPad.materials = [padMat]
+            let padNode = SCNNode(geometry: leafPad)
+            padNode.eulerAngles = SCNVector3(Float.pi / 2, 0, 0)
+            padNode.position = SCNVector3(fruitPos.x, fruitPos.y, z + zOff * S + 0.003)
+            terrarium.addChildNode(padNode)
+
+            let body = SCNSphere(radius: radius)
+            let fMat = SCNMaterial()
+            fMat.diffuse.contents = color
+            fMat.roughness.contents = 0.42
+            body.materials = [fMat]
+            let fNode = SCNNode(geometry: body)
+            fNode.name = name
+            fNode.position = fruitPos
+            terrarium.addChildNode(fNode)
+
+            extraFoods.append(SIMD3<Double>(Double(fruitPos.x), Double(fruitPos.y), Double(fruitPos.z)))
         }
 
-        // Kitchen counter along back wall (+Y)
-        addBox(-0.92, 0.8 - 0.29, 0.002, 0.14, 0.8 - 0.04, 0.35, counterB, color: rgb(0.89, 0.90, 0.88), solid: true, name: "counter_body")
-        addBox(-0.94, 0.8 - 0.31, 0.35, 0.16, 0.8 - 0.03, 0.376, counterT, color: rgb(0.42, 0.45, 0.46), solid: true, name: "counter_top")
-        addBox(-0.62, 0.8 - 0.24, 0.376, -0.37, 0.8 - 0.08, 0.396, sinkMetal, color: rgb(0.74, 0.77, 0.79), solid: true, name: "counter_sink")
-        addBox(-0.82, 0.8 - 0.14, 0.65, -0.22, 0.8 - 0.03, 0.68, tableWood, color: rgb(0.52, 0.36, 0.23), solid: true, name: "wall_shelf")
+        // 1) Ripe berry cluster on mossy patch (front-right)
+        addFruitStation(x: 0.28, y: -0.36, zOff: 0.0, radius: 0.055,
+                        color: UIColor(red: 0.78, green: 0.16, blue: 0.28, alpha: 1.0),
+                        name: "fruit_berry")
+        // 2) Ripe peach/apple chunk near the sunlit twig (west-north)
+        addFruitStation(x: -0.26, y: 0.28, zOff: 0.0, radius: 0.068,
+                        color: UIColor(red: 0.94, green: 0.48, blue: 0.22, alpha: 1.0),
+                        name: "fruit_peach")
+        // 3) Golden mango wedge on the east floor near the driftwood
+        addFruitStation(x: 0.42, y: 0.16, zOff: 0.0, radius: 0.062,
+                        color: UIColor(red: 0.96, green: 0.78, blue: 0.20, alpha: 1.0),
+                        name: "fruit_mango")
 
-        // Potted plant in back-right corner
-        let px: Float = 0.76, py: Float = 0.58
-        addBox(px - 0.064, py - 0.064, 0.002, px + 0.064, py + 0.064, 0.145, potMat, color: rgb(0.71, 0.42, 0.28), solid: true, name: "plant_pot")
-        addBox(px - 0.095, py - 0.095, 0.145, px + 0.095, py + 0.095, 0.265, leafDark, color: rgb(0.31, 0.53, 0.29), solid: true, name: "plant_leaf1")
-        addBox(px - 0.064, py - 0.064, 0.265, px + 0.064, py + 0.064, 0.370, leafLight, color: rgb(0.41, 0.64, 0.35), solid: true, name: "plant_leaf2")
-
-        // Ceiling pendant lamp
-        addBox(-0.008, -0.008, 0.84, 0.008, 0.008, 1.12 - 0.004, cordMat, color: rgb(0.19, 0.20, 0.23), solid: false, name: "lamp_cord")
-        addBox(-0.11, -0.11, 0.78, 0.11, 0.11, 0.84, shadeMat, color: rgb(0.93, 0.73, 0.42), solid: true, name: "lamp_shade")
-        addBox(-0.032, -0.032, 0.74, 0.032, 0.032, 0.78, bulbMat, color: rgb(1.0, 0.97, 0.80), solid: true, name: "lamp_bulb")
-
-        // Keep floor + walls visible to the fly's compound eyes
-        room.enumerateChildNodes { node, _ in
+        // Keep terrarium visible to the fly's compound eyes
+        terrarium.enumerateChildNodes { node, _ in
             node.categoryBitMask = 0x2
         }
-        scene.rootNode.addChildNode(room)
-        return obstacles
+        scene.rootNode.addChildNode(terrarium)
+        return (obstacles, extraFoods)
     }
 
-    /// Physical AABB collision against room walls, ceiling, and solid furniture.
-    /// Pushes `pos` cleanly outside any intersecting box (never a behavioral script).
-    func resolveCollision(pos: inout SIMD3<Double>, radius: Double) -> Bool {
+    /// Physical AABB collision against terrarium glass walls, skylight, stones,
+    /// twigs, and foliage. Pushes `pos` cleanly outside any intersecting box and
+    /// outputs the outward surface `normal` so the body slides smoothly instead
+    /// of executing a scripted yaw spin.
+    func resolveCollision(pos: inout SIMD3<Double>, radius: Double, normal: inout SIMD3<Double>) -> Bool {
         var hit = false
+        normal = .zero
         let maxX = Double(FlyWorld.roomHalfW) - radius
         let maxY = Double(FlyWorld.roomHalfD) - radius
         let maxZ = Double(floorZ + FlyWorld.roomHeight) - radius
-        if pos.x > maxX { pos.x = maxX; hit = true }
-        if pos.x < -maxX { pos.x = -maxX; hit = true }
-        if pos.y > maxY { pos.y = maxY; hit = true }
-        if pos.y < -maxY { pos.y = -maxY; hit = true }
-        if pos.z > maxZ { pos.z = maxZ; hit = true }
+        if pos.x > maxX { pos.x = maxX; normal += SIMD3(-1, 0, 0); hit = true }
+        if pos.x < -maxX { pos.x = -maxX; normal += SIMD3(1, 0, 0); hit = true }
+        if pos.y > maxY { pos.y = maxY; normal += SIMD3(0, -1, 0); hit = true }
+        if pos.y < -maxY { pos.y = -maxY; normal += SIMD3(0, 1, 0); hit = true }
+        if pos.z > maxZ { pos.z = maxZ; normal += SIMD3(0, 0, -1); hit = true }
 
         for obs in roomObstacles where obs.solid {
             let minX = Double(obs.min.x) - radius
@@ -650,73 +703,92 @@ final class FlyWorld: @unchecked Sendable {
             let dy0 = pos.y - minY, dy1 = maxY - pos.y
             let dz0 = pos.z - minZ, dz1 = maxZ - pos.z
             let m = min(min(dx0, dx1), min(min(dy0, dy1), min(dz0, dz1)))
-            if m == dz1 { pos.z = maxZ }
-            else if m == dx0 { pos.x = minX }
-            else if m == dx1 { pos.x = maxX }
-            else if m == dy0 { pos.y = minY }
-            else if m == dy1 { pos.y = maxY }
-            else { pos.z = minZ }
+            if m == dz1 { pos.z = maxZ; normal += SIMD3(0, 0, 1) }
+            else if m == dx0 { pos.x = minX; normal += SIMD3(-1, 0, 0) }
+            else if m == dx1 { pos.x = maxX; normal += SIMD3(1, 0, 0) }
+            else if m == dy0 { pos.y = minY; normal += SIMD3(0, -1, 0) }
+            else if m == dy1 { pos.y = maxY; normal += SIMD3(0, 1, 0) }
+            else { pos.z = minZ; normal += SIMD3(0, 0, -1) }
             hit = true
         }
+        let nLen = (normal.x * normal.x + normal.y * normal.y + normal.z * normal.z).squareRoot()
+        if nLen > 1e-6 { normal /= nLen }
         return hit
     }
 
-    /// Ultra-fast pure-math raycast against the enclosed room, furniture AABBs,
-    /// food spot, and thrown looming sphere. Replaces expensive duplicate 3D rendering.
+    func resolveCollision(pos: inout SIMD3<Double>, radius: Double) -> Bool {
+        var n = SIMD3<Double>.zero
+        return resolveCollision(pos: &pos, radius: radius, normal: &n)
+    }
+
+    /// Evaluates the strongest odor concentration & drive across all ripe fruit
+    /// stations in the terrarium (index 0 uses the primary `odorField` directly).
+    func sampleAllFruitsOdor(at point: SIMD3<Double>, tMs: Double) -> (concentration: Double, drive: Double) {
+        var bestC = odorField.concentration(at: point, tMs: tMs)
+        var bestD = odorField.drive(at: point, tMs: tMs)
+        if foodStations.count > 1 {
+            var tempField = odorField
+            for i in 1..<foodStations.count {
+                tempField.moveSource(to: foodStations[i])
+                let c = tempField.concentration(at: point, tMs: tMs)
+                if c > bestC {
+                    bestC = c
+                    bestD = tempField.drive(at: point, tMs: tMs)
+                }
+            }
+        }
+        return (bestC, bestD)
+    }
+
+    /// Pure-math raycast against the exact same terrarium bounds, stones, twigs,
+    /// moss mounds, fern tufts, and ripe fruit stations shown in SceneKit.
     func raycastRoom(origin o: SIMD3<Float>,
                      dir d: SIMD3<Float>,
-                     maxDist: Float = 24.0,
+                     maxDist: Float = 16.0,
                      foodPos: SIMD3<Float>? = nil,
                      loomPos: SIMD3<Float>? = nil) -> (r: UInt8, g: UInt8, b: UInt8, dist: Float) {
         var bestT = maxDist
-        var cr: UInt8 = 230, cg: UInt8 = 226, cb: UInt8 = 216
+        var cr: UInt8 = 228, cg: UInt8 = 238, cb: UInt8 = 224
         let invX: Float = abs(d.x) > 1e-6 ? 1.0 / d.x : 1e9
         let invY: Float = abs(d.y) > 1e-6 ? 1.0 / d.y : 1e9
         let invZ: Float = abs(d.z) > 1e-6 ? 1.0 / d.z : 1e9
 
-        // Floor / ceiling / 4 walls
+        // Soil floor / sunlit skylight / 4 glass walls (brighter on the -X sunlit side)
         if d.z < -1e-6 {
             let t = (floorZ - o.z) / d.z
             if t > 0.01 && t < bestT {
-                bestT = t; cr = 168; cg = 128; cb = 87
+                bestT = t; cr = 74; cg = 56; cb = 41 // rich soil
             }
         } else if d.z > 1e-6 {
             let t = (floorZ + FlyWorld.roomHeight - o.z) / d.z
             if t > 0.01 && t < bestT {
-                bestT = t; cr = 245; cg = 242; cb = 235
+                bestT = t; cr = 248; cg = 245; cb = 222 // warm skylight
             }
         }
         if d.y > 1e-6 {
             let t = (FlyWorld.roomHalfD - o.y) / d.y
             if t > 0.01 && t < bestT {
-                bestT = t; cr = 181; cg = 199; cb = 184 // back sage wall
+                bestT = t; cr = 204; cg = 224; cb = 210 // garden glass
             }
         } else if d.y < -1e-6 {
             let t = (-FlyWorld.roomHalfD - o.y) / d.y
             if t > 0.01 && t < bestT {
-                bestT = t; cr = 232; cg = 227; cb = 214 // front cream wall
+                bestT = t; cr = 210; cg = 226; cb = 216
             }
         }
         if d.x < -1e-6 {
             let t = (-FlyWorld.roomHalfW - o.x) / d.x
             if t > 0.01 && t < bestT {
-                bestT = t
-                let hy = o.y + d.y * t
-                let hz = o.z + d.z * t - floorZ
-                if abs(hy) < 0.34 * FlyWorld.roomScale && hz > 0.40 * FlyWorld.roomScale && hz < 0.86 * FlyWorld.roomScale {
-                    cr = 158; cg = 212; cb = 245 // bright window sky
-                } else {
-                    cr = 224; cg = 217; cb = 204
-                }
+                bestT = t; cr = 250; cg = 244; cb = 206 // bright sunlit glass (-X)
             }
         } else if d.x > 1e-6 {
             let t = (FlyWorld.roomHalfW - o.x) / d.x
             if t > 0.01 && t < bestT {
-                bestT = t; cr = 224; cg = 217; cb = 204
+                bestT = t; cr = 198; cg = 216; cb = 202 // shaded glass (+X)
             }
         }
 
-        // Furniture & decor AABBs
+        // Exact terrarium obstacle AABBs (stones, twigs, moss mounds, ferns, frame)
         for obs in roomObstacles {
             let t1 = (obs.min.x - o.x) * invX, t2 = (obs.max.x - o.x) * invX
             let t3 = (obs.min.y - o.y) * invY, t4 = (obs.max.y - o.y) * invY
@@ -729,16 +801,28 @@ final class FlyWorld: @unchecked Sendable {
             }
         }
 
-        // Food sphere (bright warm yellow-green)
-        if let fp = foodPos {
+        // All ripe fruit stations (distinct high-contrast colours for compound eyes)
+        let fruitColors: [(UInt8, UInt8, UInt8)] = [
+            (245, 224, 112), // primary banana
+            (204, 44, 72),   // berry
+            (240, 124, 58),  // peach
+            (246, 198, 52),  // mango
+        ]
+        for (idx, fs) in foodStations.enumerated() {
+            let fp = (idx == 0 && foodPos != nil)
+                ? foodPos!
+                : SIMD3<Float>(Float(fs.x), Float(fs.y), Float(fs.z))
             let oc = o - fp
             let b = oc.x * d.x + oc.y * d.y + oc.z * d.z
-            let c = oc.x * oc.x + oc.y * oc.y + oc.z * oc.z - 0.08 * 0.08
+            let rad: Float = idx == 0 ? 0.068 : 0.070
+            let c = oc.x * oc.x + oc.y * oc.y + oc.z * oc.z - rad * rad
             let disc = b * b - c
             if disc > 0 {
                 let t = -b - disc.squareRoot()
                 if t > 0.01 && t < bestT {
-                    bestT = t; cr = 240; cg = 218; cb = 92
+                    bestT = t
+                    let fc = fruitColors[idx % fruitColors.count]
+                    cr = fc.0; cg = fc.1; cb = fc.2
                 }
             }
         }
@@ -757,8 +841,8 @@ final class FlyWorld: @unchecked Sendable {
             }
         }
 
-        // Gentle distance fog/shading so depth reads clearly in both eye cards
-        let shade = max(0.35, min(1.0, 1.0 - (bestT / (maxDist * 1.15)) * 0.55))
+        // Atmospheric depth shading for crisp depth perception in both eye panes
+        let shade = max(0.38, min(1.0, 1.0 - (bestT / (maxDist * 1.15)) * 0.50))
         return (UInt8(Float(cr) * shade), UInt8(Float(cg) * shade), UInt8(Float(cb) * shade), bestT)
     }
 
@@ -879,6 +963,11 @@ final class FlyWorld: @unchecked Sendable {
     /// odor sampling (`odorField`) and its compound eyes (`WorldEyeCapture`).
     func placeFood(at pos: SIMD3<Double>) {
         odorField.moveSource(to: pos)
+        if !foodStations.isEmpty {
+            foodStations[0] = pos
+        } else {
+            foodStations = [pos]
+        }
         if let node = scene.rootNode.childNode(withName: "odor_source", recursively: true) {
             node.position = SCNVector3(Float(pos.x), Float(pos.y), floorZ + 0.004)
         }

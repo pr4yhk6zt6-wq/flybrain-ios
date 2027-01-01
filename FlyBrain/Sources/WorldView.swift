@@ -562,7 +562,15 @@ final class WorldModel: ObservableObject {
     private var dnBaseLeftLeg: Double = 0
     private var dnBaseRightLeg: Double = 0
     private var dnBaseWingPower: Double = 0
+    private var dnBaseWingSteer: Double = 0
+    private var dnBaseFrontBias: Double = 0
+    private var dnScaleLeftLeg: Double = 2.5
+    private var dnScaleRightLeg: Double = 2.5
+    private var dnScaleWingPower: Double = 3.0
+    private var dnScaleWingSteer: Double = 2.5
+    private var dnScaleFrontBias: Double = 2.0
     private var dnBaseInitialized = false
+    private var lastRateGeneration: Int = -1
     // Muscle low-pass filtered rates (smooths raw spike-rate jitter) + hysteresis latch
     private var smLeftLeg: Double = 0
     private var smRightLeg: Double = 0
@@ -573,6 +581,8 @@ final class WorldModel: ObservableObject {
     private var dnWingLatched = false
     private var dnWalkLatched = false
     private var dnGroomLatched = false
+    private var dnContactTactile: Double = 0
+    private var dnFlightVelZ: Double = 0
     struct BrainSample {
         let t: Double
         let legL: Double
@@ -759,23 +769,28 @@ final class WorldModel: ObservableObject {
         }
         // Push real world senses into the connectome & read real motor pool firing rates.
         let nowPump = CFAbsoluteTimeGetCurrent()
-        if nowPump - lastCordPumpTime >= 0.050 {
+        if nowPump - lastCordPumpTime >= 0.045 {
             lastCordPumpTime = nowPump
             if let sim = engine.simulation {
                 indexDNPoolsIfNeeded(sim: sim, groups: engine.groupNames)
-                // Sensors -> Brain
-                sim.setGroupDrive("descending", 2.5)
+                // Gentle intrinsic tonic arousal modulated by real sensory salience
+                // (never forcing a hard 2.5 blast so the fly can rest, explore, or react naturally).
+                let opticSalience = min(1.0, abs(leftEyeDrive - rightEyeDrive) * 2.5)
+                let arousal = Float(1.05 + min(0.95, odorDrive * 0.45 + opticSalience * 0.55 + dnContactTactile * 0.65))
+                sim.setGroupDrive("descending", arousal)
                 sim.setGroupDrive("sensory_olfactory", Float(odorDrive))
                 let yawRate = Float(dnTurnRate)
-                sim.setGroupDrive("sensory_haltere_left", max(0, 1.0 + yawRate * 0.5))
-                sim.setGroupDrive("sensory_haltere_right", max(0, 1.0 - yawRate * 0.5))
+                sim.setGroupDrive("sensory_haltere_left", max(0, 1.0 + yawRate * 0.35))
+                sim.setGroupDrive("sensory_haltere_right", max(0, 1.0 - yawRate * 0.35))
             }
             let affordable = Int((wallSeconds * 1000.0 * 1.2).rounded(.up))
             engine.pump(count: min(cordStepsPerFrame, max(1, affordable)),
                         leftEye: leftEyeTex, rightEye: rightEyeTex)
-            if let sim = engine.simulation {
-                readDNMotorPools(sim: sim)
-            }
+        }
+        // Only harvest motor pool rates when the GPU has actually completed a new batch.
+        if let sim = engine.simulation, sim.rateUpdateGeneration != lastRateGeneration {
+            lastRateGeneration = sim.rateUpdateGeneration
+            readDNMotorPools(sim: sim)
         }
 
         // Adapt on what the connectome actually managed over the last window, so
@@ -939,48 +954,62 @@ final class WorldModel: ObservableObject {
     }
 
     private func readDNMotorPools(sim: SimulationEngine) {
-        func avg(_ names: [String]) -> Double {
+        func avgSmooth(_ names: [String]) -> Double {
             guard !names.isEmpty else { return 0 }
             var s = 0.0
-            for n in names { s += Double(sim.groupRate(n)) }
+            for n in names { s += Double(sim.groupRateSmooth(n)) }
             return s / Double(names.count)
         }
-        dnLeftLegRate = avg(dnLeftPools)
-        dnRightLegRate = avg(dnRightPools)
-        dnFrontLegRate = avg(dnFrontPools)
-        dnMidRearLegRate = avg(dnMidRearPools)
-        let wpL = Double(sim.groupRate("motor_wing_power_left"))
-        let wpR = Double(sim.groupRate("motor_wing_power_right"))
-        let wsL = Double(sim.groupRate("motor_wing_steering_left"))
-        let wsR = Double(sim.groupRate("motor_wing_steering_right"))
+        dnLeftLegRate = avgSmooth(dnLeftPools)
+        dnRightLegRate = avgSmooth(dnRightPools)
+        dnFrontLegRate = avgSmooth(dnFrontPools)
+        dnMidRearLegRate = avgSmooth(dnMidRearPools)
+        let wpL = Double(sim.groupRateSmooth("motor_wing_power_left"))
+        let wpR = Double(sim.groupRateSmooth("motor_wing_power_right"))
+        let wsL = Double(sim.groupRateSmooth("motor_wing_steering_left"))
+        let wsR = Double(sim.groupRateSmooth("motor_wing_steering_right"))
         dnWingPowerRate = (wpL + wpR) * 0.5
         dnWingSteerDiff = wsL - wsR
-        dnDescRate = Double(sim.groupRate("descending"))
+        dnDescRate = Double(sim.groupRateSmooth("descending"))
 
-        // Low-pass filter (analogous to insect muscle fusion time constant)
-        let k = dnBrainUpdates == 0 ? 1.0 : 0.16
+        // Second-stage insect-muscle fusion low-pass filter
+        let k = dnBrainUpdates == 0 ? 1.0 : 0.14
         smLeftLeg += (dnLeftLegRate - smLeftLeg) * k
         smRightLeg += (dnRightLegRate - smRightLeg) * k
         smFrontLeg += (dnFrontLegRate - smFrontLeg) * k
         smMidRearLeg += (dnMidRearLegRate - smMidRearLeg) * k
         smWingPower += (dnWingPowerRate - smWingPower) * k
         smWingSteer += (dnWingSteerDiff - smWingSteer) * k
+        let frontRaw = smFrontLeg - smMidRearLeg
 
-        if !dnBaseInitialized && dnBrainUpdates >= 3 {
-            dnBaseLeftLeg = dnLeftLegRate
-            dnBaseRightLeg = dnRightLegRate
-            dnBaseWingPower = dnWingPowerRate
+        // Wait for 12 completed GPU batches so the LIF network exits its startup transient
+        if !dnBaseInitialized && dnBrainUpdates >= 12 {
+            dnBaseLeftLeg = smLeftLeg
+            dnBaseRightLeg = smRightLeg
+            dnBaseWingPower = smWingPower
+            dnBaseWingSteer = smWingSteer
+            dnBaseFrontBias = frontRaw
             dnBaseInitialized = true
         } else if dnBaseInitialized {
-            // Very slow adaptation so sustained brain bursts clearly drive movement.
-            let a = 0.008
-            dnBaseLeftLeg += (dnLeftLegRate - dnBaseLeftLeg) * a
-            dnBaseRightLeg += (dnRightLegRate - dnBaseRightLeg) * a
-            dnBaseWingPower += (dnWingPowerRate - dnBaseWingPower) * a
+            // Very slow per-pool homeostatic baseline & adaptive scale tracking
+            // so natural L/R resting asymmetry in BANC never causes endless spinning.
+            let a = 0.010
+            dnBaseLeftLeg += (smLeftLeg - dnBaseLeftLeg) * a
+            dnBaseRightLeg += (smRightLeg - dnBaseRightLeg) * a
+            dnBaseWingPower += (smWingPower - dnBaseWingPower) * a
+            dnBaseWingSteer += (smWingSteer - dnBaseWingSteer) * a
+            dnBaseFrontBias += (frontRaw - dnBaseFrontBias) * a
+
+            let sa = 0.025
+            dnScaleLeftLeg = max(1.5, dnScaleLeftLeg + (abs(smLeftLeg - dnBaseLeftLeg) - dnScaleLeftLeg) * sa)
+            dnScaleRightLeg = max(1.5, dnScaleRightLeg + (abs(smRightLeg - dnBaseRightLeg) - dnScaleRightLeg) * sa)
+            dnScaleWingPower = max(2.0, dnScaleWingPower + (abs(smWingPower - dnBaseWingPower) - dnScaleWingPower) * sa)
+            dnScaleWingSteer = max(1.5, dnScaleWingSteer + (abs(smWingSteer - dnBaseWingSteer) - dnScaleWingSteer) * sa)
+            dnScaleFrontBias = max(1.5, dnScaleFrontBias + (abs(frontRaw - dnBaseFrontBias) - dnScaleFrontBias) * sa)
         }
         dnBrainUpdates &+= 1
         cordLine = String(format: "DN brain %d · desc %.1f Hz · L %.1f R %.1f · wing %.1f",
-                          dnBrainUpdates, dnDescRate, dnLeftLegRate, dnRightLegRate, dnWingPowerRate)
+                          dnBrainUpdates, dnDescRate, smLeftLeg, smRightLeg, smWingPower)
 
         let stateCode: Int
         if dnFlying || dnWingLatched { stateCode = 4 }
@@ -991,13 +1020,13 @@ final class WorldModel: ObservableObject {
 
         if dnAnimClock - dnLastSampleT >= 0.08 {
             dnLastSampleT = dnAnimClock
-            let dL = dnBaseInitialized ? (smLeftLeg - dnBaseLeftLeg) : 0.0
-            let dR = dnBaseInitialized ? (smRightLeg - dnBaseRightLeg) : 0.0
-            let dW = dnBaseInitialized ? (smWingPower - dnBaseWingPower) : 0.0
-            let fb = smFrontLeg - smMidRearLeg
+            let zL = dnBaseInitialized ? (smLeftLeg - dnBaseLeftLeg) / dnScaleLeftLeg : 0.0
+            let zR = dnBaseInitialized ? (smRightLeg - dnBaseRightLeg) / dnScaleRightLeg : 0.0
+            let zW = dnBaseInitialized ? (smWingPower - dnBaseWingPower) / dnScaleWingPower : 0.0
+            let zF = dnBaseInitialized ? (frontRaw - dnBaseFrontBias) / dnScaleFrontBias : 0.0
             dnTelemetry.append(BrainSample(
-                t: dnAnimClock, legL: dL, legR: dR, wing: dW,
-                frontBias: fb, descHz: dnDescRate, odor: odorDrive, state: stateCode
+                t: dnAnimClock, legL: zL, legR: zR, wing: zW,
+                frontBias: zF, descHz: dnDescRate, odor: odorDrive, state: stateCode
             ))
             if dnTelemetry.count > 60 {
                 dnTelemetry.removeFirst(dnTelemetry.count - 60)
@@ -1007,10 +1036,11 @@ final class WorldModel: ObservableObject {
             dnLastLoggedState = dnStateLabel
             appendBrainEvent(String(format: "%.1fs → %@ (w=%.2f L=%.2f R=%.2f T1=%.2f od=%.2f)",
                                     dnAnimClock, dnStateLabel,
-                                    dnBaseInitialized ? (smWingPower - dnBaseWingPower) : 0,
-                                    dnBaseInitialized ? (smLeftLeg - dnBaseLeftLeg) : 0,
-                                    dnBaseInitialized ? (smRightLeg - dnBaseRightLeg) : 0,
-                                    smFrontLeg - smMidRearLeg, odorDrive))
+                                    dnBaseInitialized ? (smWingPower - dnBaseWingPower) / dnScaleWingPower : 0,
+                                    dnBaseInitialized ? (smLeftLeg - dnBaseLeftLeg) / dnScaleLeftLeg : 0,
+                                    dnBaseInitialized ? (smRightLeg - dnBaseRightLeg) / dnScaleRightLeg : 0,
+                                    dnBaseInitialized ? (frontRaw - dnBaseFrontBias) / dnScaleFrontBias : 0,
+                                    odorDrive))
         }
     }
 
@@ -1043,7 +1073,10 @@ final class WorldModel: ObservableObject {
     private func stepDNMode(dt: Double) {
         initDNPoseIfNeeded()
         ensureDNLegCache()
-        dnAnimClock += dt
+        let clampedDt = min(0.05, max(0.0, dt))
+        dnAnimClock += clampedDt
+        // Natural decay of tactile bump sensation fed back to the brain's arousal
+        dnContactTactile = max(0.0, dnContactTactile - clampedDt * 1.4)
 
         // Read genuine left/right retinal luminance deltas from the raycast eyes.
         let nowLumL = eyeCapture?.leftLuminance ?? prevEyeLumL
@@ -1053,37 +1086,39 @@ final class WorldModel: ObservableObject {
         prevEyeLumL = nowLumL
         prevEyeLumR = nowLumR
 
-        // Smoothed delta motor drive relative to the connectome's own firing baseline.
-        let dLegL = dnBaseInitialized ? (smLeftLeg - dnBaseLeftLeg) : 0.0
-        let dLegR = dnBaseInitialized ? (smRightLeg - dnBaseRightLeg) : 0.0
-        let legSum = (dLegL + dLegR) * 0.5
-        let legDiff = dLegR - dLegL
-        let wingDelta = dnBaseInitialized ? (smWingPower - dnBaseWingPower) : 0.0
-        let frontBias = smFrontLeg - smMidRearLeg
+        // Dimensionless per-pool normalized motor modulation (removes L/R resting asymmetry)
+        let zLegL = dnBaseInitialized ? max(-3.0, min(3.0, (smLeftLeg - dnBaseLeftLeg) / dnScaleLeftLeg)) : 0.0
+        let zLegR = dnBaseInitialized ? max(-3.0, min(3.0, (smRightLeg - dnBaseRightLeg) / dnScaleRightLeg)) : 0.0
+        let legSum = (zLegL + zLegR) * 0.5
+        let legDiff = zLegR - zLegL
+        let wingDelta = dnBaseInitialized ? max(-3.0, min(3.0, (smWingPower - dnBaseWingPower) / dnScaleWingPower)) : 0.0
+        let wingSteer = dnBaseInitialized ? max(-3.0, min(3.0, (smWingSteer - dnBaseWingSteer) / dnScaleWingSteer)) : 0.0
+        let frontBias = dnBaseInitialized ? max(-3.0, min(3.0, ((smFrontLeg - smMidRearLeg) - dnBaseFrontBias) / dnScaleFrontBias)) : 0.0
 
-        // Schmitt-trigger hysteresis latches (zero hardcoded timers, eliminates rapid state chatter!)
+        // Wide Schmitt-trigger hysteresis latches on normalized signals (zero jitter/chatter!)
         if dnWingLatched {
-            if wingDelta < 0.7 { dnWingLatched = false }
+            if wingDelta < 0.35 { dnWingLatched = false }
         } else {
-            if wingDelta > 2.8 { dnWingLatched = true }
+            if wingDelta > 1.35 { dnWingLatched = true }
         }
 
-        let speedScale = max(0.0, min(1.0, (legSum + 0.5) / 6.5))
+        let speedScale = max(0.0, min(1.0, (legSum + 0.25) / 1.85))
         if dnWalkLatched {
-            if speedScale < 0.10 { dnWalkLatched = false }
+            if speedScale < 0.14 { dnWalkLatched = false }
         } else {
-            if speedScale > 0.24 { dnWalkLatched = true }
+            if speedScale > 0.36 { dnWalkLatched = true }
         }
 
         if dnGroomLatched {
-            if frontBias < 0.8 || dnWalkLatched { dnGroomLatched = false }
+            if frontBias < 0.40 || dnWalkLatched { dnGroomLatched = false }
         } else {
-            if frontBias > 1.8 && !dnWalkLatched { dnGroomLatched = true }
+            if frontBias > 1.15 && !dnWalkLatched { dnGroomLatched = true }
         }
 
         let wingActive = dnFlying || dnWingLatched
-        let brainTurn = max(-1.8, min(1.8, (legDiff * 0.30) + (smWingSteer * 0.22)))
-        let eyeTurn = max(-0.8, min(0.8, (dR - dL) * 2.0))
+        // Purely neural turning torque + subtle bilateral optic-flow asymmetry
+        let brainTurn = max(-1.35, min(1.35, (legDiff * 0.42) + (wingSteer * 0.28)))
+        let eyeTurn = max(-0.45, min(0.45, (dR - dL) * 1.4))
 
         var targetSpeed: Double
         var targetTurn: Double
@@ -1092,31 +1127,31 @@ final class WorldModel: ObservableObject {
 
         if wingActive {
             dnStateLabel = dnFlying ? "flying (manual)" : "flying (brain wing pools)"
-            targetSpeed = max(0.18, 0.26 + speedScale * 0.22)
-            targetTurn = max(-2.0, min(2.0, brainTurn + eyeTurn))
+            targetSpeed = max(0.16, 0.20 + speedScale * 0.20)
+            targetTurn = max(-1.5, min(1.5, brainTurn + eyeTurn))
             if !dnFlying {
-                dnTargetAlt = max(0.0, min(2.0, (wingDelta - 0.7) * 0.22))
+                dnTargetAlt = max(0.0, min(1.4, (wingDelta - 0.35) * 0.55))
             }
         } else {
             if !dnFlying { dnTargetAlt = 0.0 }
             if dnWalkLatched {
                 dnStateLabel = odorDrive > 0.08 ? "foraging (brain)" : "walking (brain)"
-                targetSpeed = 0.08 + speedScale * 0.28
-                targetTurn = max(-1.9, min(1.9, brainTurn + eyeTurn))
+                targetSpeed = 0.05 + speedScale * 0.22
+                targetTurn = max(-1.4, min(1.4, brainTurn + eyeTurn))
             } else if dnGroomLatched {
                 dnStateLabel = "grooming (brain T1)"
                 grooming = true
                 targetSpeed = 0.0
-                targetTurn = brainTurn * 0.2
+                targetTurn = brainTurn * 0.12
             } else if odorDrive > 0.12 {
                 dnStateLabel = "feeding (odor)"
                 feeding = true
                 targetSpeed = 0.0
-                targetTurn = brainTurn * 0.2
+                targetTurn = brainTurn * 0.12
             } else {
-                dnStateLabel = "resting (brain)"
+                dnStateLabel = dnBaseInitialized ? "resting (brain)" : "warming up brain…"
                 targetSpeed = 0.0
-                targetTurn = brainTurn * 0.15
+                targetTurn = brainTurn * 0.08
             }
         }
 
@@ -1126,7 +1161,7 @@ final class WorldModel: ObservableObject {
         case .auto:
             break
         case .forceWalk:
-            targetSpeed = 0.20; targetTurn = 0.0; grooming = false; feeding = false
+            targetSpeed = 0.18; targetTurn = 0.0; grooming = false; feeding = false
             dnFlying = false; dnTargetAlt = 0.0
         case .forceIdle:
             targetSpeed = 0.0; targetTurn = 0.0; grooming = false; feeding = false
@@ -1135,42 +1170,62 @@ final class WorldModel: ObservableObject {
             targetSpeed = 0.0; targetTurn = 0.0; grooming = true; feeding = false
             dnFlying = false; dnTargetAlt = 0.0
         case .forceFly:
-            targetSpeed = 0.30; targetTurn = 0.0; grooming = false; feeding = false
-            dnFlying = true; dnTargetAlt = 2.0
+            targetSpeed = 0.26; targetTurn = 0.0; grooming = false; feeding = false
+            dnFlying = true; dnTargetAlt = 1.1
         }
 
-        // Smooth physical velocity & vertical lift/descent (no snapping)
-        let velLerp = min(1.0, dt * 5.0)
+        // Smooth physical velocity & angular momentum (natural damping, zero snapping)
+        let velLerp = min(1.0, clampedDt * 3.2)
+        let turnLerp = min(1.0, clampedDt * 3.8)
         dnSmoothSpeed += (targetSpeed - dnSmoothSpeed) * velLerp
-        dnSmoothTurn += (targetTurn - dnSmoothTurn) * velLerp
+        dnSmoothTurn += (targetTurn - dnSmoothTurn) * turnLerp
 
-        let altLerp = min(1.0, dt * (dnTargetAlt > dnFlightAlt ? 3.5 : 2.2))
-        dnFlightAlt += (dnTargetAlt - dnFlightAlt) * altLerp
-        if dnFlightAlt < 0.004 && dnTargetAlt == 0 { dnFlightAlt = 0 }
+        // Smooth vertical flight inertia (wing lift vs gentle drag/gravity)
+        let altErr = dnTargetAlt - dnFlightAlt
+        let desiredVelZ = max(-0.65, min(0.75, altErr * 2.1))
+        dnFlightVelZ += (desiredVelZ - dnFlightVelZ) * min(1.0, clampedDt * 4.2)
+        dnFlightAlt = max(0.0, dnFlightAlt + dnFlightVelZ * clampedDt)
+        if dnFlightAlt < 0.003 && dnTargetAlt == 0 {
+            dnFlightAlt = 0
+            dnFlightVelZ = 0
+        }
 
         let speed = dnSmoothSpeed
         let turnRate = dnSmoothTurn
         dnSpeed = speed
         dnTurnRate = turnRate
-        dnYaw += turnRate * dt
-        dnPos.x += cos(dnYaw) * speed * dt
-        dnPos.y += sin(dnYaw) * speed * dt
+        dnYaw += turnRate * clampedDt
 
-        // Physical AABB collision against room walls, ceiling, and solid furniture.
+        // Advance with desired horizontal velocity vector
+        var vx = cos(dnYaw) * speed
+        var vy = sin(dnYaw) * speed
+        dnPos.x += vx * clampedDt
+        dnPos.y += vy * clampedDt
+
+        // Pure physical AABB collision & surface sliding (NO scripted yaw bounce).
+        // Contact feeds `dnContactTactile` back to the brain so the animal senses it.
         var bodyPos3 = SIMD3<Double>(dnPos.x, dnPos.y, dnBaseZ + dnFlightAlt)
-        let hitObstacle = world.resolveCollision(pos: &bodyPos3, radius: 0.16)
+        var hitNormal = SIMD3<Double>.zero
+        let hitObstacle = world.resolveCollision(pos: &bodyPos3, radius: 0.14, normal: &hitNormal)
         dnPos.x = bodyPos3.x
         dnPos.y = bodyPos3.y
         if hitObstacle {
-            dnYaw += (legDiff >= 0 ? 1.0 : -1.0) * .pi * 0.55 * dt
+            // Remove only the velocity component pointing into the surface so it glides cleanly.
+            let vn = vx * hitNormal.x + vy * hitNormal.y
+            if vn < 0 {
+                vx -= vn * hitNormal.x
+                vy -= vn * hitNormal.y
+                dnSmoothSpeed = (vx * vx + vy * vy).squareRoot()
+            }
+            dnContactTactile = min(1.0, dnContactTactile + 0.45)
             dnCollisionCount &+= 1
             if dnAnimClock - dnLastCollisionLogT >= 1.5 {
                 dnLastCollisionLogT = dnAnimClock
-                appendBrainEvent(String(format: "%.1fs • HIT obstacle (%.2f, %.2f)", dnAnimClock, dnPos.x, dnPos.y))
+                appendBrainEvent(String(format: "%.1fs • TOUCH obstacle (%.2f, %.2f)", dnAnimClock, dnPos.x, dnPos.y))
             }
         }
 
-        applyDNTripodPose(dt: dt, grooming: grooming, feeding: feeding)
+        applyDNTripodPose(dt: clampedDt, grooming: grooming, feeding: feeding)
     }
 
     private func ensureDNLegCache() {
@@ -1342,7 +1397,7 @@ final class WorldModel: ObservableObject {
         let femurFlip: Double = tuningFlipFemur ? -1.0 : 1.0
         let tibiaFlip: Double = tuningFlipTibia ? -1.0 : 1.0
 
-        dnWingOpen += ((flying ? 1.0 : 0.0) - dnWingOpen) * min(1.0, clampedDt * 7.5)
+        dnWingOpen += ((flying ? 1.0 : 0.0) - dnWingOpen) * min(1.0, clampedDt * 4.8)
         if dnWingOpen > 0.001 {
             dnWingPhase += clampedDt * wingHz * 2.0 * .pi
         }
@@ -1438,13 +1493,13 @@ final class WorldModel: ObservableObject {
             var femur = L.femurUp * walkUp * 0.6 * (1.0 - dnFlightBlend) + flyFemur * dnFlightBlend
             var tibia = L.tibiaLift * walkUp * 0.8 * (1.0 - dnFlightBlend) + flyTibia * dnFlightBlend
 
-            // Smooth anterior T1 grooming blend (zero hard swap)
+            // Smooth anterior T1 grooming blend (natural brushing rhythm, zero jitter)
             if L.id == "T1_left" && dnGroomBlend > 0.005 {
-                let up = 0.65 + 0.35 * abs(sin(dnAnimClock * 4.2))
+                let up = 0.65 + 0.35 * abs(sin(dnAnimClock * 3.2))
                 let g = dnGroomBlend
-                swing = swing * (1.0 - g) + (L.swingSign * 0.5 * up) * g
-                femur = femur * (1.0 - g) + (L.femurUp * (0.7 * up + 0.12 * sin(t * 36.0) * up)) * g
-                tibia = tibia * (1.0 - g) + (L.tibiaLift * 1.1 * up) * g
+                swing = swing * (1.0 - g) + (L.swingSign * 0.45 * up) * g
+                femur = femur * (1.0 - g) + (L.femurUp * (0.65 * up + 0.10 * sin(t * 7.5) * up)) * g
+                tibia = tibia * (1.0 - g) + (L.tibiaLift * 1.0 * up) * g
             }
 
             dnJointTargets[L.swingIdx] = swingFlip * swing
@@ -1454,30 +1509,32 @@ final class WorldModel: ObservableObject {
 
         // ---- antennae, head, and abdomen micro-motion (blended) ------------
         setPairTarget("antenna_left", 0.15 * dnWalkBlend)
-        setPairTarget("antenna_abduct_left", (0.10 * sin(t * 1.3) + 0.05 * sin(t * 4.7)) * standBlend)
+        setPairTarget("antenna_abduct_left", (0.08 * sin(t * 1.1) + 0.04 * sin(t * 2.7)) * standBlend)
         if let ri = dnJointIndexByName["antenna_abduct_right"] {
-            dnJointTargets[ri] = (0.10 * sin(t * 1.1 + 2.0)) * standBlend * (dnMirrorSign["antenna_abduct_right"] ?? 1.0)
+            dnJointTargets[ri] = (0.08 * sin(t * 0.95 + 2.0)) * standBlend * (dnMirrorSign["antenna_abduct_right"] ?? 1.0)
         }
         if let hi = dnJointIndexByName["head_twist"] {
-            dnJointTargets[hi] = 0.10 * sin(t * 0.7) * standBlend
+            dnJointTargets[hi] = 0.08 * sin(t * 0.6) * standBlend
         }
         if let hi = dnJointIndexByName["head_abduct"] {
-            dnJointTargets[hi] = (-0.16 * dnFeedBlend) + (0.04 * sin(t * 0.9 + 1.0) * standBlend)
+            dnJointTargets[hi] = (-0.14 * dnFeedBlend) + (0.03 * sin(t * 0.8 + 1.0) * standBlend)
         }
         for i in 1...4 {
             let name = (i == 1) ? "abdomen" : "abdomen_\(i)"
             if let ai = dnJointIndexByName[name] {
-                dnJointTargets[ai] = 0.03 * sin(dnCPGPhases[0] * 2.0) * dnWalkBlend
-                    + 0.025 * sin(t * 5.8 + Double(i) * 0.3) * standBlend
+                dnJointTargets[ai] = 0.025 * sin(dnCPGPhases[0] * 2.0) * dnWalkBlend
+                    + 0.018 * sin(t * 2.8 + Double(i) * 0.3) * standBlend
             }
         }
 
-        // Smooth joint easing (wings/halteres follow dnWingPhase directly)
-        let ease = min(1.0, clampedDt * 14.0)
+        // Smooth joint easing for ALL joints (including wings/halteres so takeoff/landing never teleports)
+        let bodyEase = min(1.0, clampedDt * 12.0)
+        let wingEase = min(1.0, clampedDt * 18.0)
         for i in 0..<min(dyn.nj, dyn.q.count) {
             let want = dnJointTargets[i] ?? 0.0
             let isWing = i < dnJointIsWing.count ? dnJointIsWing[i] : false
-            let next = isWing ? want : (dyn.q[i] + (want - dyn.q[i]) * ease)
+            let k = isWing ? wingEase : bodyEase
+            let next = dyn.q[i] + (want - dyn.q[i]) * k
             let lo = i < dyn.lo.count ? dyn.lo[i] : -Double.pi
             let hi = i < dyn.hi.count ? dyn.hi[i] : Double.pi
             dyn.q[i] = max(lo, min(hi, next))
@@ -1713,7 +1770,7 @@ final class WorldEyeCapture {
             for px in 0..<width {
                 let u = (2.0 * (Float(px) + 0.5) / Float(width) - 1.0) * aspect * tanHalfFov
                 let dir = simd_normalize(fwd + right * u + up * v)
-                let hit = world.raycastRoom(origin: origin, dir: dir, maxDist: 22.0,
+                let hit = world.raycastRoom(origin: origin, dir: dir, maxDist: 16.0,
                                             foodPos: foodPos, loomPos: loomPos)
                 let i = row + px
                 let o = i * 4
